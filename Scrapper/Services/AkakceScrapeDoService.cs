@@ -60,7 +60,10 @@ public class AkakceScrapeDoService
     /// Search Akakce for a product by name via Scrape.do (no Selenium/browser needed) and return
     /// ranked (title, url, listing price) candidates, mirroring what the Selenium search does.
     /// </summary>
-    public async Task<List<(string Title, string Url, decimal ListingPrice)>> SearchProductCandidatesAsync(string productName, int maxCandidates = 12)
+    public async Task<List<(string Title, string Url, decimal ListingPrice)>> SearchProductCandidatesAsync(
+        string productName,
+        int maxCandidates = 12,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(productName))
             return new();
@@ -74,17 +77,13 @@ public class AkakceScrapeDoService
             var searchQuery = firstSpace > 0 ? trimmedName[(firstSpace + 1)..] : trimmedName;
 
             var searchUrl = $"https://www.akakce.com/arama/?q={System.Net.WebUtility.UrlEncode(searchQuery)}";
-            var encodedUrl = System.Net.WebUtility.UrlEncode(searchUrl);
-            var apiUrl = $"{_config.BaseUrl}?url={encodedUrl}&token={_config.ApiToken}";
-
-            var response = await _httpClient.GetAsync(apiUrl);
-            if (!response.IsSuccessStatusCode)
+            var (ok, status, html) = await _fetcher.GetHtmlAsync(searchUrl, cancellationToken);
+            if (!ok)
             {
-                Console.WriteLine($"[ScrapeDoAkakce] Search returned {(int)response.StatusCode} for '{productName}'");
+                Console.WriteLine($"[ScrapeDoAkakce] Search returned {status} for '{productName}'");
                 return new();
             }
 
-            var html = await response.Content.ReadAsStringAsync();
             if (string.IsNullOrWhiteSpace(html) || html.Length < 500)
                 return new();
 
@@ -292,26 +291,6 @@ public class AkakceScrapeDoService
         {
             product.ErrorMessage = $"Scrape.do error: {ex.Message}";
         }
-                var title = System.Net.WebUtility.HtmlDecode(titleNode.InnerText.Trim());
-                if (!title.Contains("Just a moment", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (title.Contains(" | ")) title = title.Split(" | ")[0].Trim();
-                    if (title.Contains(" Fiyatlar�")) title = title.Split(" Fiyatlar�")[0].Trim();
-                    product.Name = title;
-                }
-            }
-
-            // Extract image
-            var ogImage = doc.DocumentNode.SelectSingleNode("//meta[@property='og:image']");
-            if (ogImage != null)
-            {
-                var imgUrl = ogImage.GetAttributeValue("content", "");
-                if (!string.IsNullOrEmpty(imgUrl))
-                {
-                    if (imgUrl.StartsWith("//")) imgUrl = "https:" + imgUrl;
-                    product.ImageUrl = imgUrl;
-                }
-            }
 
         return product;
     }
@@ -476,8 +455,7 @@ public class AkakceScrapeDoService
     private static void ParseOffers(JsonElement offersRoot, AkakceProductInfo product)
     {
         var offersList = new List<JsonElement>();
-                // Get the offers � may be nested under AggregateOffer, a direct array, or a single Offer
-                var offersList = new List<JsonElement>();
+        // Get the offers - may be nested under AggregateOffer, a direct array, or a single Offer.
 
         if (offersRoot.ValueKind == JsonValueKind.Object &&
             offersRoot.TryGetProperty("offers", out var nested))

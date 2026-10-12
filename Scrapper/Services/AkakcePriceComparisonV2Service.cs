@@ -3,6 +3,7 @@ using Scrapper.Models;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.IO;
 using System.Text;
@@ -28,7 +29,6 @@ public class AkakcePriceComparisonV2Service
     private const int TOP_CANDIDATES_TO_VALIDATE = 4;
     private const int SCRAPEDO_DELAY_MS = 450;
 
-    public AkakcePriceComparisonV2Service(AkakceScrapeDoService scrapeDoService)
     // Relaxed acceptance
     private const int ACCEPT_SCORE_THRESHOLD = 66;
     private const int ACCEPT_SCORE_LEAD = 5;
@@ -95,7 +95,6 @@ public class AkakcePriceComparisonV2Service
             var isCsv = fileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
             await onProgress(1, $"Reading {(isCsv ? "CSV" : "Excel")} file...", "info");
 
-            var readResult = AkakceMatchingEngine.ReadInputExcel(excelStream);
             var readResult = isCsv ? ReadInputCsv(inputStream) : ReadInputExcel(inputStream);
             var inputRows = readResult.Rows;
             int duplicatesSkipped = readResult.DuplicatesSkipped;
@@ -179,140 +178,28 @@ public class AkakcePriceComparisonV2Service
                 {
                     await Report(
                         pct,
-                        $"[{i + 1}/{inputRows.Count}] Matching: {AkakceMatchingEngine.Truncate(row.SearchName, 70)}",
                         $"[{done}/{inputRows.Count}] Matching: {Truncate(row.SearchName, 70)}",
                         "info");
 
                     var outcome = await MatchRowAsync(row, onProgress, pct, cts.Token);
 
-                    rows.Add(row);
-                    if (queries.Count == 0)
-                    {
-                        row.ErrorMessage = "No usable search query could be built";
-                        Interlocked.Increment(ref unmatchedCount);
-                        return;
-                    }
-
                     if (outcome.Matched)
-                    var listingCandidates = await SearchAndScoreCandidatesAsync(
-                        row,
-                        fingerprint,
-                        queries,
-                        cts.Token);
-
-                    if (listingCandidates.Count == 0)
                     {
-                        matchedCount++;
-                        await onProgress(
-                        row.ErrorMessage = "No relevant search candidates found";
-                        Interlocked.Increment(ref unmatchedCount);
-                        Interlocked.Increment(ref searchFailureCount);
-                        return;
-                    }
-
-                    var shortlisted = listingCandidates
-                        .OrderByDescending(x => x.Score)
-                        .ThenByDescending(x => x.TokenOverlapCount)
-                        .Take(TOP_CANDIDATES_TO_VALIDATE)
-                        .ToList();
-
-                    var validated = new List<ValidatedCandidate>();
-
-                    foreach (var candidate in shortlisted)
-                    {
-                        if (cts.Token.IsCancellationRequested)
-                            break;
-
-                        try
-                        {
-                            // row.SearchName steers variant selection when the candidate
-                            // turns out to be a variant group page.
-                            var product = await _scrapeDoService.ScrapeProductAsync(
-                                candidate.Candidate.Url, row.SearchName, cts.Token);
-
-                            if (product == null)
-                            {
-                                validated.Add(new ValidatedCandidate(
-                                    candidate.Candidate,
-                                    candidate.Score - 6,
-                                    candidate.Reasons.Append("Detail page returned null").ToList(),
-                                    null));
-
-                                Interlocked.Increment(ref detailFailureCount);
-                            }
-                            else
-                            {
-                                var finalScore = ScoreDetailCandidate(row, fingerprint, candidate, product, out var detailReasons);
-
-                                validated.Add(new ValidatedCandidate(
-                                    candidate.Candidate,
-                                    finalScore,
-                                    candidate.Reasons.Concat(detailReasons).Distinct().ToList(),
-                                    product));
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            validated.Add(new ValidatedCandidate(
-                                candidate.Candidate,
-                                candidate.Score - 6,
-                                candidate.Reasons.Append($"Detail validation failed: {ex.Message}").ToList(),
-                                null));
-
-                            Interlocked.Increment(ref detailFailureCount);
-                        }
-
-                        try
-                        {
-                            await Task.Delay(SCRAPEDO_DELAY_MS, cts.Token);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            break;
-                        }
-                    }
-
-                    if (cts.Token.IsCancellationRequested)
-                    {
-                        row.ErrorMessage = "Cancelled";
-                        return;
-                    }
-
-                    if (validated.Count == 0)
-                    {
-                        row.ErrorMessage = "No candidate detail pages could be validated";
-                        Interlocked.Increment(ref unmatchedCount);
-                        return;
-                    }
-
-                    var orderedValidated = validated
-                        .OrderByDescending(x => x.Score)
-                        .ToList();
-
-                    var best = orderedValidated[0];
-                    var second = orderedValidated.Count > 1 ? orderedValidated[1] : null;
-
-                    if (IsConfidentMatch(best, second))
-                    {
-                        ApplyAcceptedMatch(row, best);
                         Interlocked.Increment(ref matchedCount);
-
                         await Report(
                             pct,
-                            $"Matched: {AkakceMatchingEngine.Truncate(row.AkakceName, 70)}",
+                            $"Matched: {Truncate(row.AkakceName, 70)}",
                             "success");
                     }
                     else
                     {
-                        unmatchedCount++;
-                        if (outcome.SearchFailed) searchFailureCount++;
-                        if (outcome.DetailFailed) detailFailureCount++;
-                        row.ErrorMessage = BuildNoConfidenceMessage(orderedValidated);
                         Interlocked.Increment(ref unmatchedCount);
+                        if (outcome.SearchFailed) Interlocked.Increment(ref searchFailureCount);
+                        if (outcome.DetailFailed) Interlocked.Increment(ref detailFailureCount);
 
                         await Report(
                             pct,
-                            $"No confident match: {AkakceMatchingEngine.Truncate(row.SearchName, 60)}",
+                            $"No confident match: {Truncate(row.SearchName, 60)}",
                             "warning");
                     }
                 }
@@ -376,43 +263,27 @@ public class AkakcePriceComparisonV2Service
     private readonly record struct MatchOutcome(bool Matched, bool SearchFailed, bool DetailFailed);
 
     private async Task<MatchOutcome> MatchRowAsync(
-    private async Task<List<ScoredCandidate>> SearchAndScoreCandidatesAsync(
         PriceComparisonRow row,
         Func<int, string, string, Task> onProgress,
         int pct,
-        ProductFingerprint fingerprint,
-        List<string> queries,
         CancellationToken cancellationToken)
     {
-        var fingerprint = AkakceMatchingEngine.BuildFingerprint(row);
-        var queries = AkakceMatchingEngine.BuildSearchQueries(row, fingerprint);
+        var fingerprint = BuildFingerprint(row);
+        var queries = BuildSearchQueries(row, fingerprint);
 
         if (queries.Count == 0)
-        // Deliberately silent: at four queries per product this would add thousands of
-        // interleaved lines to the live log on a full run without telling the operator
-        // anything they act on.
-        foreach (var query in queries)
         {
             row.ErrorMessage = "No usable search query could be built";
             return new MatchOutcome(false, false, false);
         }
-            if (cancellationToken.IsCancellationRequested)
-                break;
 
-            List<(string Title, string Url, decimal ListingPrice)> rawCandidates;
-            try
-            {
-                rawCandidates = await _searchService.SearchProductCandidatesAsync(
-                    query, MAX_SEARCH_RESULTS_PER_QUERY, cancellationToken);
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[PriceCompV2] Search query failed '{query}': {ex.Message}");
-                continue;
-            }
-
-        var listingCandidates = await AkakceMatchingEngine.SearchAndScoreCandidatesAsync(
-            (q, max) => _scrapeDoService.SearchProductCandidatesAsync(q, max), row, fingerprint, queries, onProgress, pct, cancellationToken);
+        var listingCandidates = await SearchAndScoreCandidatesAsync(
+            row,
+            onProgress,
+            pct,
+            fingerprint,
+            queries,
+            cancellationToken);
 
         if (listingCandidates.Count == 0)
         {
@@ -426,10 +297,7 @@ public class AkakcePriceComparisonV2Service
             .Take(TOP_CANDIDATES_TO_VALIDATE)
             .ToList();
 
-        await onProgress(
-            pct,
-            $"Validating top {shortlisted.Count} candidate(s) via detail pages...",
-            "info");
+        await onProgress(pct, $"Validating top {shortlisted.Count} candidate(s) via detail pages...", "info");
 
         var validated = new List<ValidatedCandidate>();
         bool detailFailed = false;
@@ -441,7 +309,7 @@ public class AkakcePriceComparisonV2Service
 
             try
             {
-                var product = await _scrapeDoService.ScrapeProductAsync(candidate.Candidate.Url);
+                var product = await _scrapeDoService.ScrapeProductAsync(candidate.Candidate.Url, row.SearchName, cancellationToken);
 
                 if (product == null)
                 {
@@ -473,57 +341,19 @@ public class AkakcePriceComparisonV2Service
                     null));
 
                 detailFailed = true;
-        if (source.ModelTokens.Count > 0)
-        {
-            var modelOverlap = source.ModelTokens.Intersect(detailModels, StringComparer.OrdinalIgnoreCase).ToList();
-
-            if (modelOverlap.Count > 0)
-            {
-                score += 18;
-
-                // Separate a real part number from an incidental one. "ddr5" or "16gb"
-                // overlapping means little; "ax5u6400c3216g-clarbk" overlapping means
-                // this is the same product, and IsConfidentMatch treats it that way.
-                var distinctive = modelOverlap.Where(IsDistinctiveSku).ToList();
-                if (distinctive.Count > 0)
-                    detailReasons.Add($"Distinctive SKU confirmed on detail page: {string.Join(", ", distinctive)}");
-                else
-                    detailReasons.Add($"Model confirmed on detail page: {string.Join(", ", modelOverlap)}");
             }
-            else if (FindSkuInTitle(source.ModelTokens, detailNorm) is { } sku)
-            {
-                // Exact token comparison misses SKUs that the two titles punctuate
-                // differently ("AX5U6400C3216G-CLARBK" tokenised one way on our side and
-                // another on Akakce's), so fall back to containment.
-                score += 22;
-                detailReasons.Add($"Distinctive SKU confirmed on detail page: {sku}");
-            }
-            else if (detailModels.Count > 0)
-            {
-                score -= 10;
-                detailReasons.Add("Detail page model differs");
-            }
-        }
 
             try
             {
                 await Task.Delay(SCRAPEDO_DELAY_MS, cancellationToken);
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException)
             {
                 break;
             }
         }
 
         if (cancellationToken.IsCancellationRequested)
-        score += ScoreColourAgreement(source.NormalizedTitle, detailNorm, detailReasons);
-
-        var bestDetailPrice = GetBestProductPrice(product);
-        score += ScorePriceSanity(row.MyPrice, bestDetailPrice, out var detailPriceReason);
-        if (!string.IsNullOrWhiteSpace(detailPriceReason))
-            detailReasons.Add($"Detail price: {detailPriceReason}");
-
-        if (product.SellerCount > 0)
         {
             row.ErrorMessage = "Cancelled";
             return new MatchOutcome(false, false, detailFailed);
@@ -535,9 +365,36 @@ public class AkakcePriceComparisonV2Service
             return new MatchOutcome(false, false, true);
         }
 
-        var orderedValidated = validated
-            .OrderByDescending(x => x.Score)
-        return score;
+        var orderedValidated = validated.OrderByDescending(x => x.Score).ToList();
+        var best = orderedValidated[0];
+        var second = orderedValidated.Count > 1 ? orderedValidated[1] : null;
+
+        if (IsConfidentMatch(best, second))
+        {
+            ApplyAcceptedMatch(row, best);
+            return new MatchOutcome(true, false, detailFailed);
+        }
+
+        row.ErrorMessage = BuildNoConfidenceMessage(orderedValidated);
+        return new MatchOutcome(false, false, detailFailed);
+    }
+
+    private Task<List<ScoredCandidate>> SearchAndScoreCandidatesAsync(
+        PriceComparisonRow row,
+        Func<int, string, string, Task> onProgress,
+        int pct,
+        ProductFingerprint fingerprint,
+        List<string> queries,
+        CancellationToken cancellationToken)
+    {
+        return AkakceMatchingEngine.SearchAndScoreCandidatesAsync(
+            (query, maxCandidates) => _searchService.SearchProductCandidatesAsync(query, maxCandidates, cancellationToken),
+            row,
+            fingerprint,
+            queries,
+            onProgress,
+            pct,
+            cancellationToken);
     }
 
     private static bool IsConfidentMatch(ValidatedCandidate best, ValidatedCandidate? second)
@@ -739,10 +596,6 @@ public class AkakcePriceComparisonV2Service
             .Select(x => $"[{x.Score}] {Truncate(x.Product?.Name ?? x.Candidate.Title, 55)}")
             .ToList();
 
-        var best = orderedValidated[0];
-        var second = orderedValidated.Count > 1 ? orderedValidated[1] : null;
-        // Spell out why the leader fell short. Without this a reviewer only sees a
-        // number and cannot tell a genuine near-miss from a wrong product.
         var best = ordered[0];
         var verdict = best.Score < ACCEPT_SCORE_THRESHOLD
             ? $"below threshold ({best.Score} < {ACCEPT_SCORE_THRESHOLD})"
@@ -754,11 +607,9 @@ public class AkakcePriceComparisonV2Service
              + $" || Best-candidate signals: {string.Join("; ", best.Reasons)}";
     }
 
-        if (AkakceMatchingEngine.IsConfidentMatch(best, second))
-        {
-            AkakceMatchingEngine.ApplyAcceptedMatch(row, best);
-            return new MatchOutcome(true, false, detailFailed);
-        }
+    private static string NormalizeMarketplace(string raw) =>
+        AkakceMatchingEngine.NormalizeMarketplace(raw);
+
     // =========================
     // Fingerprint + search query building
     // =========================
@@ -1190,10 +1041,6 @@ public class AkakcePriceComparisonV2Service
         row.CheapestExcludingMediaMarkt = competitor;
     }
 
-        row.ErrorMessage = AkakceMatchingEngine.BuildNoConfidenceMessage(orderedValidated);
-        return new MatchOutcome(false, false, detailFailed);
-    }
-
     private static async Task SendComplete(Func<int, string, string, Task> onProgress, string? fileName, int productCount)
     {
         var data = new
@@ -1206,7 +1053,6 @@ public class AkakcePriceComparisonV2Service
 
         await onProgress(100, System.Text.Json.JsonSerializer.Serialize(data), "complete");
     }
-}
 
     private static string Truncate(string? s, int max) =>
         string.IsNullOrWhiteSpace(s) ? string.Empty : s.Length > max ? s[..max] + "..." : s;
@@ -1497,31 +1343,4 @@ public class AkakcePriceComparisonV2Service
         return headers;
     }
 
-    private sealed record ProductFingerprint(
-        string OriginalTitle,
-        string NormalizedTitle,
-        string Brand,
-        string Gtin,
-        string Category,
-        HashSet<string> Tokens,
-        HashSet<string> ModelTokens,
-        Dictionary<string, string> Attributes);
-
-    private sealed record SearchCandidateInfo(
-        string Query,
-        string Title,
-        string Url,
-        decimal ListingPrice);
-
-    private sealed record ScoredCandidate(
-        SearchCandidateInfo Candidate,
-        int Score,
-        int TokenOverlapCount,
-        List<string> Reasons);
-
-    private sealed record ValidatedCandidate(
-        SearchCandidateInfo Candidate,
-        int Score,
-        List<string> Reasons,
-        AkakceProductInfo? Product);
 }
