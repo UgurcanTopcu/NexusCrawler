@@ -342,7 +342,7 @@ public class AkakceScraperService
         }
     }
 
-    private static void SetBrandFromName(AkakceProductInfo product)
+    internal static void SetBrandFromName(AkakceProductInfo product)
     {
         if (string.IsNullOrWhiteSpace(product.Name))
         {
@@ -628,7 +628,7 @@ public class AkakceScraperService
             .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
     }
 
-    private static void ApplySellerSelectionOptions(
+    internal static void ApplySellerSelectionOptions(
         AkakceProductInfo product,
         int maxSellersPerProduct,
         bool includePreferredMarketplaceMatches,
@@ -686,7 +686,7 @@ public class AkakceScraperService
             .ToList();
     }
 
-    private static List<string> ParsePreferredMarketplaces(string? preferredMarketplaces)
+    internal static List<string> ParsePreferredMarketplaces(string? preferredMarketplaces)
     {
         if (string.IsNullOrWhiteSpace(preferredMarketplaces))
         {

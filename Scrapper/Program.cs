@@ -15,6 +15,7 @@ builder.Services.AddSingleton<TrendyolScraperService>();
 builder.Services.AddSingleton<HepsiburadaScraperService>();
 builder.Services.AddSingleton<AkakceScraperService>();
 builder.Services.AddSingleton<AkakceSearchService>();
+builder.Services.AddSingleton<AkakceKeywordSearchService>();
 builder.Services.AddSingleton<AkakcePriceComparisonService>();
 builder.Services.AddSingleton<AkakceScrapeDoService>();
 builder.Services.AddSingleton<AkakcePriceComparisonV2Service>();
@@ -616,6 +617,35 @@ app.MapPost("/api/akakce/search", async (HttpRequest request, AkakceSearchServic
     }, "text/event-stream");
 });
 
+// Akakce bulk keyword search - each pasted term → top N products → full seller report
+app.MapPost("/api/akakce/search-keywords", async (AkakceKeywordSearchRequest request, AkakceKeywordSearchService keywordService) =>
+{
+    return Results.Stream(async (stream) =>
+    {
+        var writer = new StreamWriter(stream);
+
+        try
+        {
+            await keywordService.ProcessKeywordsAsync(
+                request.Keywords,
+                request.MaxProductsPerKeyword,
+                SseHelper.CreateProgressCallback(writer),
+                request.SessionId,
+                request.ScanVariants,
+                request.MaxSellersPerProduct,
+                request.IncludePreferredMarketplaceMatches,
+                request.PreferredMarketplaces,
+                request.UseScrapeDo,
+                request.SeparateFilePerKeyword
+            );
+        }
+        catch (Exception ex)
+        {
+            await SseHelper.SendErrorAsync(writer, ex.Message);
+        }
+    }, "text/event-stream");
+});
+
 // Hepsiburada barcode search endpoint - search by barcode from Excel
 app.MapPost("/api/hepsiburada-barcode/search", async (HttpRequest request, HepsiburadaBarcodeSearchService barcodeService) =>
 {
@@ -683,6 +713,7 @@ app.MapPost("/api/akakce/stop/{sessionId}", (string sessionId) =>
 {
     AkakceScraperService.StopSession(sessionId);
     AkakceSearchService.StopSession(sessionId);
+    AkakceKeywordSearchService.StopSession(sessionId);
     AkakcePriceComparisonService.StopSession(sessionId);
     AkakcePriceComparisonV2Service.StopSession(sessionId);
     // Also stop any group sub-sessions
@@ -783,6 +814,7 @@ Console.WriteLine("🌐 Open your browser and navigate to: http://localhost:5000
 Console.WriteLine("   - Category Scraper: http://localhost:5000/");
 Console.WriteLine("   - Akakce Scraper: http://localhost:5000/akakce");
 Console.WriteLine("   - Akakce Search: http://localhost:5000/akakce-search");
+Console.WriteLine("   - Akakce Bulk Keywords: http://localhost:5000/akakce (Bulk Keywords mode)");
 Console.WriteLine("   - Akakce Price Compare: http://localhost:5000/akakce (Price Compare mode)");
 Console.WriteLine("   - Price Index: http://localhost:5000/price-index");
 Console.WriteLine("   - Bulk Image Uploader: http://localhost:5000/bulk-image");
@@ -840,6 +872,19 @@ public record AkakceGroupsRequest(
     bool IncludePreferredMarketplaceMatches = false,
     string? PreferredMarketplaces = null,
     bool UseScrapeDo = false
+);
+
+// Bulk keyword search: many pasted search terms → top N products each → seller report
+public record AkakceKeywordSearchRequest(
+    string[] Keywords,
+    int MaxProductsPerKeyword,
+    string? SessionId,
+    bool ScanVariants = false,
+    int MaxSellersPerProduct = 0,
+    bool IncludePreferredMarketplaceMatches = false,
+    string? PreferredMarketplaces = null,
+    bool UseScrapeDo = false,
+    bool SeparateFilePerKeyword = false
 );
 
 public record AkakceBatchCategoryRequest(

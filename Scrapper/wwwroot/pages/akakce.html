@@ -263,6 +263,7 @@
                     <div class="mode-btn active" id="modeUrl" onclick="setMode('url')">🔗 Category URL</div>
                     <div class="mode-btn" id="modeFile" onclick="setMode('file')">📄 Product URLs (Excel)</div>
                     <div class="mode-btn" id="modeSearch" onclick="setMode('search')">🔍 Search by Name</div>
+                    <div class="mode-btn" id="modeKeywords" onclick="setMode('keywords')">🧲 Bulk Keywords</div>
                     <div class="mode-btn" id="modePriceCompare" onclick="setMode('priceCompare')">💲 Price Compare</div>
                 </div>
 
@@ -399,6 +400,70 @@ https://www.akakce.com/cep-telefonu.html"
                         </div>
                     </div>
 
+                    <!-- Bulk keyword search mode: paste many search terms, scrape top N results of each -->
+                    <div class="input-section" id="keywordsSection">
+                        <div class="form-group">
+                            <label>Search Terms <span style="font-size:11px;color:#64748b;">(one per line — paste as many as you want)</span></label>
+                            <textarea id="keywordList" rows="8"
+                                placeholder="halı yıkama makinesi
+robot süpürge
+dikey süpürge
+buharlı temizleyici"
+                                style="width:100%;padding:12px 16px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.15);border-radius:10px;color:#e2e8f0;font-size:14px;resize:vertical;font-family:inherit;"></textarea>
+                            <div class="input-hint">Each line is searched on Akakçe, then the top products of that result list are scraped for sellers. Duplicate lines are ignored.</div>
+                        </div>
+
+                        <div class="form-group">
+                            <label>Products Per Search Term</label>
+                            <input type="number" id="keywordMaxProducts" min="1" max="300" value="50">
+                            <div class="input-hint">Top N results per term (follows result pages automatically). 50–100 is typical; max 300.</div>
+                        </div>
+
+                        <div class="checkbox-item">
+                            <input type="checkbox" id="scanVariantsKeywords">
+                            <label for="scanVariantsKeywords">Scan All Product Variants (Storage, Color, etc.)</label>
+                        </div>
+
+                        <div class="form-group">
+                            <label>Max Sellers Per Product</label>
+                            <input type="number" id="keywordMaxSellers" min="0" value="0">
+                            <div class="input-hint">Use 0 to keep all sellers. Example: 5 = only first 5 sellers.</div>
+                        </div>
+
+                        <div class="checkbox-item">
+                            <input type="checkbox" id="keywordPreferredOnly">
+                            <label for="keywordPreferredOnly">Only keep matching marketplaces before applying the seller limit</label>
+                        </div>
+
+                        <div class="form-group">
+                            <label>Preferred Marketplaces</label>
+                            <input type="text" id="keywordPreferredMarketplaces" value="Trendyol, Hepsiburada, n11">
+                            <div class="input-hint">Broad match checks marketplace, seller name, and seller link.</div>
+                        </div>
+
+                        <div class="checkbox-item">
+                            <input type="checkbox" id="useScrapeDoKeywords">
+                            <label for="useScrapeDoKeywords">⚡ Use Scrape.do for product pages (faster — search itself still runs through Edge)</label>
+                        </div>
+
+                        <div class="form-group">
+                            <label>Output Mode</label>
+                            <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                                <label style="flex:1;min-width:140px;display:flex;align-items:center;gap:8px;padding:10px 14px;background:rgba(236,72,153,0.15);border:1px solid #ec4899;border-radius:8px;cursor:pointer;font-size:13px;color:#f9a8d4;">
+                                    <input type="radio" name="keywordOutputMode" value="combined" checked style="accent-color:#ec4899;"> 📦 Combined
+                                </label>
+                                <label style="flex:1;min-width:140px;display:flex;align-items:center;gap:8px;padding:10px 14px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.15);border-radius:8px;cursor:pointer;font-size:13px;color:#94a3b8;">
+                                    <input type="radio" name="keywordOutputMode" value="separate" style="accent-color:#ec4899;"> 📄 One file per term
+                                </label>
+                            </div>
+                            <div class="input-hint">Combined = single Excel, grouped per search term. Separate = one Excel per term, downloadable as each finishes.</div>
+                        </div>
+
+                        <div class="example-box">
+                            <strong>What you get:</strong> the same seller report as category mode — every seller, price and marketplace for each product — with the search term stored as the category so each term is its own group in the Excel.
+                        </div>
+                    </div>
+
                     <!-- Price Compare mode -->
                     <div class="input-section" id="priceCompareSection">
                         <div class="upload-area" id="uploadAreaPriceCompare">
@@ -425,7 +490,7 @@ https://www.akakce.com/cep-telefonu.html"
 
                         <div class="checkbox-item" style="margin-top: 16px;">
                             <input type="checkbox" id="useScrapeDoCompare">
-                            <label for="useScrapeDoCompare">⚡ Use Scrape.do for seller fetch (faster, no Cloudflare on product pages)</label>
+                            <label for="useScrapeDoCompare">⚡ Use Scrape.do (pure HTTP — no Edge browser needed, same matching accuracy either way)</label>
                         </div>
                     </div>
 
@@ -476,19 +541,21 @@ https://www.akakce.com/cep-telefonu.html"
 
     <script>
         // Toggle radio button label styling
-        document.querySelectorAll('input[name="outputMode"]').forEach(radio => {
-            radio.addEventListener('change', () => {
-                document.querySelectorAll('input[name="outputMode"]').forEach(r => {
-                    const lbl = r.closest('label');
-                    if (r.checked) {
-                        lbl.style.background = 'rgba(236,72,153,0.15)';
-                        lbl.style.borderColor = '#ec4899';
-                        lbl.style.color = '#f9a8d4';
-                    } else {
-                        lbl.style.background = 'rgba(255,255,255,0.05)';
-                        lbl.style.borderColor = 'rgba(255,255,255,0.15)';
-                        lbl.style.color = '#94a3b8';
-                    }
+        ['outputMode', 'keywordOutputMode'].forEach(groupName => {
+            document.querySelectorAll(`input[name="${groupName}"]`).forEach(radio => {
+                radio.addEventListener('change', () => {
+                    document.querySelectorAll(`input[name="${groupName}"]`).forEach(r => {
+                        const lbl = r.closest('label');
+                        if (r.checked) {
+                            lbl.style.background = 'rgba(236,72,153,0.15)';
+                            lbl.style.borderColor = '#ec4899';
+                            lbl.style.color = '#f9a8d4';
+                        } else {
+                            lbl.style.background = 'rgba(255,255,255,0.05)';
+                            lbl.style.borderColor = 'rgba(255,255,255,0.15)';
+                            lbl.style.color = '#94a3b8';
+                        }
+                    });
                 });
             });
         });
@@ -570,12 +637,21 @@ https://www.akakce.com/cep-telefonu.html"
             document.getElementById('modeUrl').classList.toggle('active', mode === 'url');
             document.getElementById('modeFile').classList.toggle('active', mode === 'file');
             document.getElementById('modeSearch').classList.toggle('active', mode === 'search');
+            document.getElementById('modeKeywords').classList.toggle('active', mode === 'keywords');
             document.getElementById('modePriceCompare').classList.toggle('active', mode === 'priceCompare');
             document.getElementById('urlSection').classList.toggle('active', mode === 'url');
             document.getElementById('fileSection').classList.toggle('active', mode === 'file');
             document.getElementById('searchSection').classList.toggle('active', mode === 'search');
+            document.getElementById('keywordsSection').classList.toggle('active', mode === 'keywords');
             document.getElementById('priceCompareSection').classList.toggle('active', mode === 'priceCompare');
             updateStartBtn();
+        }
+
+        function parseKeywords() {
+            return document.getElementById('keywordList').value
+                .split('\n')
+                .map(k => k.trim())
+                .filter(k => k.length > 0);
         }
 
         function updateStartBtn() {
@@ -583,8 +659,13 @@ https://www.akakce.com/cep-telefonu.html"
             if (currentMode === 'url') btn.disabled = false;
             else if (currentMode === 'file') btn.disabled = !selectedFileUrl;
             else if (currentMode === 'search') btn.disabled = !selectedFileSearch;
+            else if (currentMode === 'keywords') btn.disabled = parseKeywords().length === 0;
             else btn.disabled = !selectedFilePriceCompare;
         }
+
+        document.getElementById('keywordList').addEventListener('input', () => {
+            if (currentMode === 'keywords') updateStartBtn();
+        });
 
         function trimLogItems() {
             const logBody = document.getElementById('logBody');
@@ -643,17 +724,46 @@ https://www.akakce.com/cep-telefonu.html"
             try {
                 const data = JSON.parse(dataLines.join('\n'));
                 if (data.progress !== undefined) updateProgress(data.progress);
-                if (data.message) addLog(data.message, data.type || 'info');
-                if (data.downloadUrl) {
-                    const link = document.createElement('a');
-                    link.href = data.downloadUrl;
-                    link.className = 'download-link';
-                    link.innerHTML = '<span>⬇️</span> Download Excel';
-                    document.getElementById('logBody').appendChild(link);
+
+                // 'complete' / 'download' events carry their payload as JSON inside message
+                const payload = (data.type === 'complete' || data.type === 'download')
+                    ? tryParseJson(data.message)
+                    : null;
+
+                if (payload) {
+                    if (payload.downloadUrl) {
+                        addDownload(payload.downloadUrl, payload.fileName);
+                    } else if (data.type === 'download') {
+                        addLog('No file produced for this batch', 'warning');
+                    }
+                } else if (data.message) {
+                    addLog(data.message, data.type || 'info');
                 }
+
+                if (data.downloadUrl) addDownload(data.downloadUrl, data.fileName);
             } catch (error) {
                 console.error('Failed to parse progress event', error, eventText);
             }
+        }
+
+        function tryParseJson(text) {
+            if (typeof text !== 'string') return null;
+            try {
+                const parsed = JSON.parse(text);
+                return parsed && typeof parsed === 'object' ? parsed : null;
+            } catch {
+                return null;
+            }
+        }
+
+        function addDownload(url, fileName) {
+            const link = document.createElement('a');
+            link.href = url;
+            link.className = 'download-link';
+            link.innerHTML = `<span>⬇️</span> Download ${fileName ? fileName : 'Excel'}`;
+            document.getElementById('logBody').appendChild(link);
+            const logBody = document.getElementById('logBody');
+            logBody.scrollTop = logBody.scrollHeight;
         }
 
         function clearLog() {
@@ -819,6 +929,33 @@ https://www.akakce.com/cep-telefonu.html"
                     formData.append('sessionId', sessionId);
                     formData.append('scanVariants', document.getElementById('scanVariantsSearch').checked);
                     const response = await fetch('/api/akakce/search', { method: 'POST', body: formData });
+                    await consumeProgressResponse(response);
+                } else if (currentMode === 'keywords') {
+                    const keywords = parseKeywords();
+                    if (keywords.length === 0) throw new Error('Paste at least one search term');
+
+                    const maxPerKeyword = parseInt(document.getElementById('keywordMaxProducts').value) || 50;
+                    const separate = (document.querySelector('input[name="keywordOutputMode"]:checked')?.value || 'combined') === 'separate';
+
+                    addLog(`🧲 ${keywords.length} search term(s) × top ${maxPerKeyword} product(s) = up to ${keywords.length * maxPerKeyword} products...`, 'info');
+
+                    const body = {
+                        keywords,
+                        maxProductsPerKeyword: maxPerKeyword,
+                        sessionId,
+                        scanVariants: document.getElementById('scanVariantsKeywords').checked,
+                        maxSellersPerProduct: parseInt(document.getElementById('keywordMaxSellers').value) || 0,
+                        includePreferredMarketplaceMatches: document.getElementById('keywordPreferredOnly').checked,
+                        preferredMarketplaces: document.getElementById('keywordPreferredMarketplaces').value,
+                        useScrapeDo: document.getElementById('useScrapeDoKeywords').checked,
+                        separateFilePerKeyword: separate
+                    };
+
+                    const response = await fetch('/api/akakce/search-keywords', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(body)
+                    });
                     await consumeProgressResponse(response);
                 } else if (currentMode === 'priceCompare') {
                     const formData = new FormData();

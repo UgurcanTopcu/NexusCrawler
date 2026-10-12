@@ -2,12 +2,13 @@ using HtmlAgilityPack;
 using Scrapper.Models;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Scrapper.Services;
 
 /// <summary>
 /// Fetches Akakce product pages via Scrape.do API and parses seller data from JSON-LD.
-/// No Selenium needed — works purely over HTTP.
+/// No Selenium needed ï¿½ works purely over HTTP.
 /// </summary>
 public class AkakceScrapeDoService
 {
@@ -18,6 +19,176 @@ public class AkakceScrapeDoService
     {
         _httpClient = httpClient;
         _config = new ScrapeDoConfig();
+    }
+
+    private static readonly Regex ProductUrlRegex = new(@",\d+\.html$", RegexOptions.Compiled);
+    private static readonly Regex ListingPriceRegex = new(@"([0-9]{1,3}(?:\.[0-9]{3})*),(\d{2})", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Search Akakce for a product by name via Scrape.do (no Selenium/browser needed) and return
+    /// ranked (title, url, listing price) candidates, mirroring what the Selenium search does.
+    /// </summary>
+    public async Task<List<(string Title, string Url, decimal ListingPrice)>> SearchProductCandidatesAsync(string productName, int maxCandidates = 12)
+    {
+        if (string.IsNullOrWhiteSpace(productName))
+            return new();
+
+        try
+        {
+            // Strip the first word (brand) - search without it for better Akakce results,
+            // matching the behavior of the Selenium search path.
+            var trimmedName = productName.Trim();
+            var firstSpace = trimmedName.IndexOf(' ');
+            var searchQuery = firstSpace > 0 ? trimmedName[(firstSpace + 1)..] : trimmedName;
+
+            var searchUrl = $"https://www.akakce.com/arama/?q={System.Net.WebUtility.UrlEncode(searchQuery)}";
+            var encodedUrl = System.Net.WebUtility.UrlEncode(searchUrl);
+            var apiUrl = $"{_config.BaseUrl}?url={encodedUrl}&token={_config.ApiToken}";
+
+            var response = await _httpClient.GetAsync(apiUrl);
+            if (!response.IsSuccessStatusCode)
+            {
+                Console.WriteLine($"[ScrapeDoAkakce] Search returned {(int)response.StatusCode} for '{productName}'");
+                return new();
+            }
+
+            var html = await response.Content.ReadAsStringAsync();
+            if (string.IsNullOrWhiteSpace(html) || html.Length < 500)
+                return new();
+
+            if (html.Contains("Just a moment", StringComparison.OrdinalIgnoreCase) ||
+                html.Contains("challenge-platform", StringComparison.OrdinalIgnoreCase) ||
+                html.Contains("cf-browser-verification", StringComparison.OrdinalIgnoreCase) ||
+                html.Contains("Verify you are human", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"[ScrapeDoAkakce] Cloudflare challenge on search for '{productName}'");
+                return new();
+            }
+
+            var doc = new HtmlDocument();
+            doc.LoadHtml(html);
+
+            // Akakce sometimes redirects a very specific query straight to the product detail
+            // page instead of showing a results list - detect and treat that as a single candidate.
+            var directProduct = TryExtractDirectProductRedirect(doc);
+            if (directProduct != null)
+                return new() { directProduct.Value };
+
+            return ExtractSearchResultCandidates(doc, maxCandidates);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ScrapeDoAkakce] Search error for '{productName}': {ex.Message}");
+            return new();
+        }
+    }
+
+    private static (string Title, string Url, decimal ListingPrice)? TryExtractDirectProductRedirect(HtmlDocument doc)
+    {
+        var scriptNodes = doc.DocumentNode.SelectNodes("//script[@type='application/ld+json']");
+        bool looksLikeProductPage = false;
+
+        if (scriptNodes != null)
+        {
+            foreach (var scriptNode in scriptNodes)
+            {
+                try
+                {
+                    using var jsonDoc = JsonDocument.Parse(scriptNode.InnerHtml.Trim());
+                    if (jsonDoc.RootElement.TryGetProperty("@type", out var typeEl))
+                    {
+                        var typeStr = typeEl.GetString();
+                        if (typeStr == "Product" || typeStr == "ProductGroup")
+                        {
+                            looksLikeProductPage = true;
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip malformed JSON-LD blocks
+                }
+            }
+        }
+
+        if (!looksLikeProductPage)
+            return null;
+
+        var canonical = doc.DocumentNode.SelectSingleNode("//link[@rel='canonical']")?.GetAttributeValue("href", "");
+        var ogUrl = doc.DocumentNode.SelectSingleNode("//meta[@property='og:url']")?.GetAttributeValue("content", "");
+        var url = !string.IsNullOrWhiteSpace(canonical) ? canonical : ogUrl;
+
+        if (string.IsNullOrWhiteSpace(url) || !ProductUrlRegex.IsMatch(url))
+            return null;
+
+        var titleNode = doc.DocumentNode.SelectSingleNode("//title");
+        var title = titleNode != null ? System.Net.WebUtility.HtmlDecode(titleNode.InnerText.Trim()) : string.Empty;
+        if (title.Contains(" | ")) title = title.Split(" | ")[0].Trim();
+        if (title.Contains(" FiyatlarÄ±")) title = title.Split(" FiyatlarÄ±")[0].Trim();
+
+        return (title, url, 0m);
+    }
+
+    private static List<(string Title, string Url, decimal ListingPrice)> ExtractSearchResultCandidates(HtmlDocument doc, int maxCandidates)
+    {
+        var results = new List<(string Title, string Url, decimal ListingPrice)>();
+
+        var container =
+            doc.DocumentNode.SelectSingleNode("//ul[@id='CPL']") ??
+            doc.DocumentNode.SelectSingleNode("//ul[contains(concat(' ', normalize-space(@class), ' '), ' pl_v9 ') and contains(concat(' ', normalize-space(@class), ' '), ' qv_v9 ')]") ??
+            doc.DocumentNode.SelectSingleNode("//ul[contains(concat(' ', normalize-space(@class), ' '), ' pl_v9 ')]");
+
+        var items = container?.SelectNodes(".//li[@data-pr]");
+        if (items == null)
+            return results;
+
+        foreach (var item in items)
+        {
+            if (results.Count >= maxCandidates)
+                break;
+
+            var link = item.SelectSingleNode(".//a[@href]");
+            if (link == null)
+                continue;
+
+            var href = link.GetAttributeValue("href", "");
+            if (string.IsNullOrWhiteSpace(href) || !ProductUrlRegex.IsMatch(href))
+                continue;
+
+            var fullUrl = href.StartsWith("/") ? "https://www.akakce.com" + href : href;
+
+            var titleNode =
+                item.SelectSingleNode(".//span[contains(@class,'pn_v8')]") ??
+                item.SelectSingleNode(".//span[contains(@class,'pn_v9')]") ??
+                item.SelectSingleNode(".//h3");
+
+            var title = titleNode != null
+                ? System.Net.WebUtility.HtmlDecode(titleNode.InnerText).Trim()
+                : System.Net.WebUtility.HtmlDecode(link.InnerText).Trim();
+
+            if (string.IsNullOrWhiteSpace(title))
+                continue;
+
+            decimal price = 0;
+            var priceNode =
+                item.SelectSingleNode(".//*[contains(@class,'pt_v8')]") ??
+                item.SelectSingleNode(".//*[contains(@class,'pr_v8')]") ??
+                item.SelectSingleNode(".//*[contains(@class,'fiyat')]") ??
+                item.SelectSingleNode(".//*[contains(@class,'price')]");
+
+            var priceText = priceNode != null ? priceNode.InnerText : item.InnerText;
+            var m = ListingPriceRegex.Match(priceText ?? string.Empty);
+            if (m.Success)
+            {
+                decimal.TryParse($"{m.Groups[1].Value.Replace(".", "")}.{m.Groups[2].Value}",
+                    NumberStyles.Any, CultureInfo.InvariantCulture, out price);
+            }
+
+            results.Add((title, fullUrl, price));
+        }
+
+        return results;
     }
 
     /// <summary>
@@ -66,7 +237,7 @@ public class AkakceScrapeDoService
                 if (!title.Contains("Just a moment", StringComparison.OrdinalIgnoreCase))
                 {
                     if (title.Contains(" | ")) title = title.Split(" | ")[0].Trim();
-                    if (title.Contains(" Fiyatlarý")) title = title.Split(" Fiyatlarý")[0].Trim();
+                    if (title.Contains(" Fiyatlarï¿½")) title = title.Split(" Fiyatlarï¿½")[0].Trim();
                     product.Name = title;
                 }
             }
@@ -135,7 +306,7 @@ public class AkakceScrapeDoService
         {
             try
             {
-                // Use InnerHtml for script tags — InnerText can mangle content in HtmlAgilityPack.
+                // Use InnerHtml for script tags ï¿½ InnerText can mangle content in HtmlAgilityPack.
                 // Do NOT HtmlDecode: &quot; inside <script> is literal JSON text, not an HTML entity.
                 // Decoding &quot; ? " would break JSON string boundaries (e.g. 9.06&quot; Tablet).
                 var json = scriptNode.InnerHtml.Trim();
@@ -155,7 +326,7 @@ public class AkakceScrapeDoService
                 if (!root.TryGetProperty("offers", out var offersRoot))
                     continue;
 
-                // Get the offers — may be nested under AggregateOffer, a direct array, or a single Offer
+                // Get the offers ï¿½ may be nested under AggregateOffer, a direct array, or a single Offer
                 var offersList = new List<JsonElement>();
 
                 if (offersRoot.TryGetProperty("offers", out var nested))

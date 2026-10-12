@@ -67,9 +67,16 @@ public class AkakceScraper : IDisposable
     private const int CLOUDFLARE_COOLDOWN_MIN = 10;
     private const int CLOUDFLARE_COOLDOWN_MAX = 20;
     
-    // Cloudflare wait timeout (seconds) ó give it a brief chance, then skip
+    // Cloudflare wait timeout (seconds) ÔøΩ give it a brief chance, then skip
     private const int CLOUDFLARE_WAIT_TIMEOUT = 5;
-    
+
+    // Seller list expansion - "Daha fazla fiyat gÔøΩr" (#SAP) can load sellers in batches,
+    // so the button is re-clicked until it disappears or stops adding rows.
+    private const string SELLER_ROW_SELECTOR = "#APL li, ul.pl_v8 > li, ul.pl_v9 > li, li.p_w";
+    private const int MAX_SELLER_EXPAND_ROUNDS = 12;
+    private const int SELLER_SETTLE_TIMEOUT_SECONDS = 12;
+    private const int SELLER_SETTLE_POLL_MS = 400;
+
     // User agent rotation list - realistic Edge versions
     private static readonly string[] UserAgents = new[]
     {
@@ -232,7 +239,7 @@ public class AkakceScraper : IDisposable
             {
                 // Fallback: start our own Edge instance from the scraper profile
                 if (onProgress != null)
-                    await onProgress(6, "?? No debug-port Edge found ó starting Edge automatically...", "info");
+                    await onProgress(6, "?? No debug-port Edge found ÔøΩ starting Edge automatically...", "info");
                 
                 try
                 {
@@ -869,7 +876,7 @@ public class AkakceScraper : IDisposable
                     return true;
                 }
 
-                // Cloudflare wasn't resolved ó don't waste time retrying, move on
+                // Cloudflare wasn't resolved ÔøΩ don't waste time retrying, move on
                 return false;
             }
             catch (WebDriverTimeoutException)
@@ -913,13 +920,13 @@ public class AkakceScraper : IDisposable
                 }
             }
 
-            // Short delay before search ó longer if Cloudflare has been seen recently
+            // Short delay before search ÔøΩ longer if Cloudflare has been seen recently
             var preSearchDelay = _cloudflareDetected
                 ? _random.Next(MIN_DELAY_CLOUDFLARE, MAX_DELAY_CLOUDFLARE)
                 : _random.Next(MIN_DELAY_SEARCH, MAX_DELAY_SEARCH);
             await Task.Delay(preSearchDelay * 1000);
 
-            // Strip the first word (brand) ó search without it for better Akakce results.
+            // Strip the first word (brand) ÔøΩ search without it for better Akakce results.
             // The full productName is still used for accessory filtering.
             var trimmedName = productName.Trim();
             var firstSpace = trimmedName.IndexOf(' ');
@@ -952,7 +959,7 @@ public class AkakceScraper : IDisposable
             
             if (isCloudflare)
             {
-                Console.WriteLine($"[AkakceSearch] Cloudflare detected for '{productName}' ó cooling down before skipping");
+                Console.WriteLine($"[AkakceSearch] Cloudflare detected for '{productName}' ÔøΩ cooling down before skipping");
                 _cloudflareDetected = true;
                 // Pause before returning so the next request doesn't immediately get blocked too
                 await Task.Delay(_random.Next(CLOUDFLARE_COOLDOWN_MIN, CLOUDFLARE_COOLDOWN_MAX) * 1000);
@@ -1244,7 +1251,7 @@ public class AkakceScraper : IDisposable
                 // Check if we're past Cloudflare
                 bool isCloudflare = title.Contains("Bir dakika", StringComparison.OrdinalIgnoreCase) ||
                                    title.Contains("Just a moment", StringComparison.OrdinalIgnoreCase) ||
-                                   title.Contains("l¸tfen", StringComparison.OrdinalIgnoreCase) ||
+                                   title.Contains("lÔøΩtfen", StringComparison.OrdinalIgnoreCase) ||
                                    title.Contains("Attention", StringComparison.OrdinalIgnoreCase) ||
                                    title.Contains("Checking", StringComparison.OrdinalIgnoreCase);
                 
@@ -1289,7 +1296,7 @@ public class AkakceScraper : IDisposable
 
     /// <summary>
     /// Pick the first search result that is not an accessory/part.
-    /// Trusts Akakce's ranking ó the first non-accessory result is usually correct.
+    /// Trusts Akakce's ranking ÔøΩ the first non-accessory result is usually correct.
     /// Falls back to the very first result if all candidates contain accessory words.
     /// </summary>
     private static (string Title, string Url) PickBestSearchMatch(
@@ -1323,7 +1330,7 @@ public class AkakceScraper : IDisposable
             Console.WriteLine($"[AkakceMatch] Skip #{i + 1} (accessory): {Truncate(title, 80)}");
         }
 
-        // All candidates have accessory words ó return the first one anyway
+        // All candidates have accessory words ÔøΩ return the first one anyway
         Console.WriteLine($"[AkakceMatch] All candidates flagged as accessory, using #1");
         return candidates[0];
     }
@@ -1331,10 +1338,10 @@ public class AkakceScraper : IDisposable
     private static readonly char[] TokenSeparators = [' ', '-', '/', '(', ')', ',', '\t'];
     private static readonly HashSet<string> StopWords = new(StringComparer.OrdinalIgnoreCase)
     {
-        "ak˝ll˝", "telefon", "cep", "telefonu", "siyah", "beyaz", "mavi", "k˝rm˝z˝",
-        "ye˛il", "gri", "pembe", "mor", "sar˝", "turuncu", "alt˝n", "g¸m¸˛",
+        "akÔøΩllÔøΩ", "telefon", "cep", "telefonu", "siyah", "beyaz", "mavi", "kÔøΩrmÔøΩzÔøΩ",
+        "yeÔøΩil", "gri", "pembe", "mor", "sarÔøΩ", "turuncu", "altÔøΩn", "gÔøΩmÔøΩÔøΩ",
         "black", "white", "blue", "red", "green", "gray", "grey", "gold", "silver", "purple",
-        "ve", "ile", "iÁin", "veya", "bir", "the", "and", "for", "with", "of"
+        "ve", "ile", "iÔøΩin", "veya", "bir", "the", "and", "for", "with", "of"
     };
 
     /// <summary>
@@ -1344,20 +1351,20 @@ public class AkakceScraper : IDisposable
     private static readonly HashSet<string> AccessoryIndicators = new(StringComparer.OrdinalIgnoreCase)
     {
         // Turkish accessory / part keywords
-        "uyumlu", "k˝l˝f", "k˝l˝f˝", "koruyucu", "koruma",
-        "kablosu", "kablo", "adaptˆr", "adaptˆr¸",
-        "˛arj", "˛arjc˝", "˛arjc˝s˝",
-        "kapak", "kapa˝", "aksesuar", "aksesuar˝",
-        "yedek", "parÁa", "parÁas˝",
-        "kolu", "aparat", "aparat˝",
-        "stand˝", "Áanta", "Áantas˝", "tutucu",
-        "filtre", "filtresi", "batarya", "bataryas˝",
+        "uyumlu", "kÔøΩlÔøΩf", "kÔøΩlÔøΩfÔøΩ", "koruyucu", "koruma",
+        "kablosu", "kablo", "adaptÔøΩr", "adaptÔøΩrÔøΩ",
+        "ÔøΩarj", "ÔøΩarjcÔøΩ", "ÔøΩarjcÔøΩsÔøΩ",
+        "kapak", "kapaÔøΩÔøΩ", "aksesuar", "aksesuarÔøΩ",
+        "yedek", "parÔøΩa", "parÔøΩasÔøΩ",
+        "kolu", "aparat", "aparatÔøΩ",
+        "standÔøΩ", "ÔøΩanta", "ÔøΩantasÔøΩ", "tutucu",
+        "filtre", "filtresi", "batarya", "bataryasÔøΩ",
         "folyo", "folyosu",
-        "bant", "band˝", "kay˝˛", "kay˝˛˝",
-        "ask˝", "ask˝s˝", "ÁerÁeve", "ÁerÁevesi",
-        "s¸ngeri", "s¸nger",
-        "montaj", "balant˝",
-        "ˆrt¸", "ˆrt¸s¸",
+        "bant", "bandÔøΩ", "kayÔøΩÔøΩ", "kayÔøΩÔøΩÔøΩ",
+        "askÔøΩ", "askÔøΩsÔøΩ", "ÔøΩerÔøΩeve", "ÔøΩerÔøΩevesi",
+        "sÔøΩngeri", "sÔøΩnger",
+        "montaj", "baÔøΩlantÔøΩ",
+        "ÔøΩrtÔøΩ", "ÔøΩrtÔøΩsÔøΩ",
         "lens", "pil",
         // English accessory / part keywords
         "compatible", "case", "cover", "protector",
@@ -1500,8 +1507,8 @@ public class AkakceScraper : IDisposable
             
             // Extract variant URLs from the page
             // Variants are in: 
-            // - #PRV_v8 (Renk seÁenekleri - Color options)
-            // - #PRG_v8 (SeÁenekler - Storage/capacity options)
+            // - #PRV_v8 (Renk seÔøΩenekleri - Color options)
+            // - #PRG_v8 (SeÔøΩenekler - Storage/capacity options)
             var variantData = jsExecutor.ExecuteScript(@"
                 var variants = [];
                 
@@ -1725,7 +1732,7 @@ public class AkakceScraper : IDisposable
                 if (!title.Contains("Just a moment"))
                 {
                     if (title.Contains(" | ")) title = title.Split(" | ")[0].Trim();
-                    if (title.Contains(" Fiyatlar˝")) title = title.Split(" Fiyatlar˝")[0].Trim();
+                    if (title.Contains(" FiyatlarÔøΩ")) title = title.Split(" FiyatlarÔøΩ")[0].Trim();
                     product.Name = title;
                 }
             }
@@ -1752,140 +1759,84 @@ public class AkakceScraper : IDisposable
         try
         {
             var jsExecutor = (IJavaScriptExecutor)_driver;
-            
-            // FIRST: Click "Show more prices" button if it exists
-            try
-            {
-                // Count sellers BEFORE clicking
-                var sellerCountBefore = jsExecutor.ExecuteScript(@"
-                    return document.querySelectorAll('#APL li, ul.pl_v8 > li, ul.pl_v9 > li, li.p_w').length;
-                ");
-                var countBefore = Convert.ToInt32(sellerCountBefore ?? 0);
-                Console.WriteLine($"[AkakceScraper] Sellers visible before click: {countBefore}");
-                
-                // Try to find and click the "Daha fazla fiyat gˆr" button
-                var showMoreButton = _driver.FindElements(By.Id("SAP"));
-                if (showMoreButton.Count > 0 && showMoreButton[0].Displayed)
-                {
-                    Console.WriteLine("[AkakceScraper] Found 'Show more prices' button, clicking...");
-                    
-                    // Scroll to the button to make sure it's in view
-                    jsExecutor.ExecuteScript("arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});", showMoreButton[0]);
-                    await Task.Delay(500);
-                    
-                    // Click the button via JavaScript (more reliable than .Click())
-                    jsExecutor.ExecuteScript("arguments[0].click();", showMoreButton[0]);
-                    Console.WriteLine("[AkakceScraper] Clicked 'Show more prices' button");
-                    
-                    // Wait for new sellers to appear (with timeout)
-                    bool newSellersLoaded = false;
-                    var startTime = DateTime.Now;
-                    var timeout = TimeSpan.FromSeconds(10);
-                    
-                    while ((DateTime.Now - startTime) < timeout)
-                    {
-                        await Task.Delay(500);
-                        
-                        // Check current seller count
-                        var currentCount = jsExecutor.ExecuteScript(@"
-                            return document.querySelectorAll('#APL li, ul.pl_v8 > li, ul.pl_v9 > li, li.p_w').length;
-                        ");
-                        var countNow = Convert.ToInt32(currentCount ?? 0);
-                        
-                        // If we have more sellers than before, the AJAX loaded
-                        if (countNow > countBefore)
-                        {
-                            Console.WriteLine($"[AkakceScraper] Additional sellers loaded! Total now: {countNow} (was {countBefore})");
-                            newSellersLoaded = true;
-                            
-                            // Wait a bit more to ensure all are rendered
-                            await Task.Delay(1000);
-                            
-                            // Scroll down to ensure all are visible
-                            jsExecutor.ExecuteScript("window.scrollBy(0, 500);");
-                            await Task.Delay(500);
-                            
-                            break;
-                        }
-                    }
-                    
-                    if (!newSellersLoaded)
-                    {
-                        Console.WriteLine("[AkakceScraper] No new sellers appeared after clicking (timeout or no more sellers)");
-                    }
-                    
-                    // Final count
-                    var finalCount = jsExecutor.ExecuteScript(@"
-                        return document.querySelectorAll('#APL li, ul.pl_v8 > li, ul.pl_v9 > li, li.p_w').length;
-                    ");
-                    Console.WriteLine($"[AkakceScraper] Final seller count in DOM: {finalCount}");
-                }
-                else
-                {
-                    Console.WriteLine("[AkakceScraper] No 'Show more prices' button found or not displayed");
-                }
-            }
-            catch (Exception btnEx)
-            {
-                // If button click fails, just continue - we'll get whatever prices are already visible
-                Console.WriteLine($"[AkakceScraper] Could not click 'Show more' button: {btnEx.Message}");
-            }
-            
-            // Method 1: Extract from JSON-LD structured data (most reliable)
+
+            // FIRST: exhaust the "Daha fazla fiyat gÔøΩr" button so the DOM holds every seller
+            await ExpandAllSellerRowsAsync(jsExecutor);
+
+            // Collect from every source, then keep whichever returned the most sellers.
+            // Akakce's JSON-LD only carries the initial (un-expanded) offer set, so it must
+            // NOT win by default - the expanded DOM is usually several times richer.
+            var candidates = new List<(string Source, List<AkakceSellerInfo> Sellers)>();
+
+            // Method 1: Extract from JSON-LD structured data
             var jsonLdData = jsExecutor.ExecuteScript(@"
                 var results = [];
                 var scripts = document.querySelectorAll('script[type=""application/ld+json""]');
-                
+
+                function pushOffer(offer) {
+                    if (!offer || !offer.price || !offer.seller || !offer.seller.name) return;
+
+                    var fullName = offer.seller.name;
+                    var marketplace = '';
+                    var sellerName = '';
+
+                    var slashIndex = fullName.indexOf('/');
+                    if (slashIndex > 0) {
+                        marketplace = fullName.substring(0, slashIndex).trim();
+                        sellerName = fullName.substring(slashIndex + 1).trim();
+                    } else {
+                        marketplace = fullName.trim();
+                        sellerName = '';
+                    }
+
+                    results.push({
+                        price: parseFloat(offer.price),
+                        marketplace: marketplace,
+                        sellerName: sellerName,
+                        url: offer.url || ''
+                    });
+                }
+
+                function collectFrom(node) {
+                    if (!node || !node.offers) return;
+
+                    var offersData = node.offers;
+                    var offersList = [];
+
+                    if (Array.isArray(offersData)) {
+                        offersList = offersData;
+                    } else if (Array.isArray(offersData.offers)) {
+                        offersList = offersData.offers;
+                    } else if (offersData['@type'] === 'Offer') {
+                        offersList = [offersData];
+                    }
+
+                    offersList.forEach(pushOffer);
+                }
+
                 scripts.forEach(function(script) {
                     try {
                         var data = JSON.parse(script.textContent);
-                        
-                        if (data['@type'] === 'Product' && data.offers) {
-                            var offersData = data.offers;
-                            var offersList = offersData.offers || (offersData['@type'] === 'Offer' ? [offersData] : []);
-                            
-                            offersList.forEach(function(offer) {
-                                if (offer.price && offer.seller && offer.seller.name) {
-                                    var fullName = offer.seller.name;
-                                    var marketplace = '';
-                                    var sellerName = '';
-                                    
-                                    var slashIndex = fullName.indexOf('/');
-                                    if (slashIndex > 0) {
-                                        marketplace = fullName.substring(0, slashIndex).trim();
-                                        sellerName = fullName.substring(slashIndex + 1).trim();
-                                    } else {
-                                        marketplace = fullName.trim();
-                                        sellerName = '';
-                                    }
-                                    
-                                    results.push({
-                                        price: parseFloat(offer.price),
-                                        marketplace: marketplace,
-                                        sellerName: sellerName,
-                                        url: offer.url || ''
-                                    });
-                                }
-                            });
-                        }
+                        var nodes = Array.isArray(data) ? data : (data['@graph'] || [data]);
+
+                        nodes.forEach(function(node) {
+                            if (!node) return;
+                            var t = node['@type'];
+                            if (t === 'Product' || t === 'ProductGroup') collectFrom(node);
+                        });
                     } catch(e) {}
                 });
-                
+
                 return JSON.stringify(results);
             ");
-            
+
             if (jsonLdData != null && jsonLdData.ToString() != "[]" && jsonLdData.ToString() != "null")
             {
-                var count = CountJsonArray(jsonLdData.ToString()!);
-                ParseJsonLdPrices(jsonLdData.ToString()!, product);
-                
-                if (product.Sellers.Count > 0)
-                {
-                    await EnrichSellerNamesViaDom(product);
-                    return;
-                }
+                var scratch = NewSellerScratch(product);
+                ParseJsonLdPrices(jsonLdData.ToString()!, scratch);
+                candidates.Add(("JSON-LD", scratch.Sellers));
             }
-            
+
             // Method 2: Try qvPrices JavaScript variable
             var pricesJson = jsExecutor.ExecuteScript(@"
                 if (typeof window.qvPrices !== 'undefined' && Array.isArray(window.qvPrices) && window.qvPrices.length > 0) {
@@ -1905,21 +1856,16 @@ public class AkakceScraper : IDisposable
             
             if (pricesJson != null && !string.IsNullOrEmpty(pricesJson.ToString()) && pricesJson.ToString() != "null")
             {
-                var count = CountJsonArray(pricesJson.ToString()!);
-                ParseQvPricesJson(pricesJson.ToString()!, product);
-                
-                if (product.Sellers.Count > 0)
-                {
-                    await EnrichSellerNamesViaDom(product);
-                    return;
-                }
+                var scratch = NewSellerScratch(product);
+                ParseQvPricesJson(pricesJson.ToString()!, scratch);
+                candidates.Add(("qvPrices", scratch.Sellers));
             }
-            
-            // Method 3: DOM extraction fallback
+
+            // Method 3: DOM extraction - the only source that sees the expanded seller list
             var domPrices = jsExecutor.ExecuteScript(@"
                 var results = [];
-                var sellerItems = document.querySelectorAll('#APL li, ul.pl_v8 > li, ul.pl_v9 > li, li.p_w');
-                
+                var sellerItems = document.querySelectorAll('" + SELLER_ROW_SELECTOR + @"');
+
                 sellerItems.forEach(function(item) {
                     var text = item.innerText || '';
                     
@@ -1944,7 +1890,7 @@ public class AkakceScraper : IDisposable
                         if (elText.startsWith('/') && elText.length > 1 && elText.length < 60) {
                             var candidate = elText.substring(1).trim();
                             candidate = candidate.split('\n')[0].trim();
-                            candidate = candidate.split('Sat˝c˝ya')[0].trim();
+                            candidate = candidate.split('SatÔøΩcÔøΩya')[0].trim();
                             
                             if (candidate && candidate.length > 1 && candidate.length < 50 &&
                                 !candidate.match(/^[0-9]/) && !candidate.includes('TL')) {
@@ -1973,14 +1919,175 @@ public class AkakceScraper : IDisposable
             
             if (domPrices != null && domPrices.ToString() != "[]")
             {
-                ParseDomPricesJson(domPrices.ToString()!, product);
+                var scratch = NewSellerScratch(product);
+                ParseDomPricesJson(domPrices.ToString()!, scratch);
+                candidates.Add(("DOM", scratch.Sellers));
             }
+
+            Console.WriteLine($"[AkakceScraper] Seller sources: "
+                + string.Join(", ", candidates.Select(c => $"{c.Source}={c.Sellers.Count}")));
+
+            var best = candidates
+                .OrderByDescending(c => c.Sellers.Count)
+                .FirstOrDefault(c => c.Sellers.Count > 0);
+
+            if (best.Sellers == null || best.Sellers.Count == 0)
+            {
+                Console.WriteLine("[AkakceScraper] No sellers found by any source");
+                return;
+            }
+
+            Console.WriteLine($"[AkakceScraper] Chose {best.Source} with {best.Sellers.Count} seller(s)");
+            ApplySellers(product, best.Sellers);
+            await EnrichSellerNamesViaDom(product);
         }
         catch (Exception ex)
         {
         }
-        
+
         await Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Scratch product used to collect one source's sellers without touching the real one.
+    /// Carries the identity fields because the parsers stamp them onto every seller.
+    /// </summary>
+    private static AkakceProductInfo NewSellerScratch(AkakceProductInfo product)
+    {
+        return new AkakceProductInfo
+        {
+            ProductUrl = product.ProductUrl,
+            ProductId = product.ProductId,
+            Name = product.Name
+        };
+    }
+
+    /// <summary>
+    /// Move the winning seller list onto the product, re-ranking by price so Rank 1 is the
+    /// cheapest, and recomputing the summary fields the parsers would normally have set.
+    /// </summary>
+    private void ApplySellers(AkakceProductInfo product, List<AkakceSellerInfo> sellers)
+    {
+        var ranked = sellers
+            .Where(s => s.Price > 0 && !string.IsNullOrEmpty(s.Marketplace))
+            .OrderBy(s => s.Price)
+            .ToList();
+
+        int rank = 1;
+        foreach (var seller in ranked)
+        {
+            seller.Rank = rank;
+            seller.Badges.RemoveAll(b => b == "En Ucuz");
+            if (rank == 1) seller.Badges.Add("En Ucuz");
+            rank++;
+        }
+
+        product.Sellers = ranked;
+        product.SellerCount = ranked.Count;
+
+        if (ranked.Count > 0)
+        {
+            product.LowestPrice = FormatTurkishPrice(ranked[0].Price);
+            product.HighestPrice = FormatTurkishPrice(ranked[^1].Price);
+        }
+    }
+
+    private int CountSellerRows(IJavaScriptExecutor jsExecutor)
+    {
+        try
+        {
+            var count = jsExecutor.ExecuteScript(
+                $"return document.querySelectorAll('{SELLER_ROW_SELECTOR}').length;");
+            return Convert.ToInt32(count ?? 0);
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// Click "Daha fazla fiyat gÔøΩr" (#SAP) repeatedly until it disappears or stops adding
+    /// rows. Akakce can load sellers in batches, so a single click is not enough.
+    /// </summary>
+    private async Task<int> ExpandAllSellerRowsAsync(IJavaScriptExecutor jsExecutor)
+    {
+        int count = CountSellerRows(jsExecutor);
+        Console.WriteLine($"[AkakceScraper] Sellers visible before expanding: {count}");
+
+        for (int round = 1; round <= MAX_SELLER_EXPAND_ROUNDS; round++)
+        {
+            try
+            {
+                // Re-query every round - the button is re-rendered after each AJAX batch
+                var showMoreButton = _driver!.FindElements(By.Id("SAP"));
+                if (showMoreButton.Count == 0 || !showMoreButton[0].Displayed)
+                {
+                    if (round == 1)
+                        Console.WriteLine("[AkakceScraper] No 'Show more prices' button found or not displayed");
+                    break;
+                }
+
+                jsExecutor.ExecuteScript(
+                    "arguments[0].scrollIntoView({behavior: 'instant', block: 'center'});", showMoreButton[0]);
+                await Task.Delay(300);
+                jsExecutor.ExecuteScript("arguments[0].click();", showMoreButton[0]);
+
+                int countAfter = await WaitForSellerRowsToSettleAsync(jsExecutor, count);
+                if (countAfter <= count)
+                {
+                    Console.WriteLine($"[AkakceScraper] Expansion round {round} added nothing - stopping at {count}");
+                    break;
+                }
+
+                Console.WriteLine($"[AkakceScraper] Expansion round {round}: {count} -> {countAfter} rows");
+                count = countAfter;
+            }
+            catch (Exception btnEx)
+            {
+                // Keep whatever is already visible rather than failing the whole product
+                Console.WriteLine($"[AkakceScraper] Could not expand seller list: {btnEx.Message}");
+                break;
+            }
+        }
+
+        Console.WriteLine($"[AkakceScraper] Final seller rows in DOM: {count}");
+        return count;
+    }
+
+    /// <summary>
+    /// Wait until the seller row count has grown past <paramref name="countBefore"/> AND held
+    /// the same value twice in a row, so a batch that renders progressively is not cut short.
+    /// </summary>
+    private async Task<int> WaitForSellerRowsToSettleAsync(IJavaScriptExecutor jsExecutor, int countBefore)
+    {
+        var deadline = DateTime.Now.AddSeconds(SELLER_SETTLE_TIMEOUT_SECONDS);
+        int lastCount = countBefore;
+        int stableReadings = 0;
+
+        while (DateTime.Now < deadline)
+        {
+            await Task.Delay(SELLER_SETTLE_POLL_MS);
+
+            int countNow = CountSellerRows(jsExecutor);
+
+            if (countNow == lastCount)
+            {
+                // Only treat a plateau as "settled" once we actually gained rows
+                if (countNow > countBefore && ++stableReadings >= 2)
+                    return countNow;
+            }
+            else
+            {
+                stableReadings = 0;
+                lastCount = countNow;
+
+                // Nudge any scroll-triggered lazy loading
+                try { jsExecutor.ExecuteScript("window.scrollBy(0, 400);"); } catch { }
+            }
+        }
+
+        return Math.Max(lastCount, CountSellerRows(jsExecutor));
     }
 
     private async Task EnrichSellerNamesViaDom(AkakceProductInfo product)
@@ -1993,8 +2100,8 @@ public class AkakceScraper : IDisposable
             
             var sellerNamesJson = jsExecutor.ExecuteScript(@"
                 var names = [];
-                var items = document.querySelectorAll('#APL li, ul.pl_v8 > li, ul.pl_v9 > li, li.p_w');
-                
+                var items = document.querySelectorAll('" + SELLER_ROW_SELECTOR + @"');
+
                 items.forEach(function(item) {
                     var sellerName = '';
                     
@@ -2006,7 +2113,7 @@ public class AkakceScraper : IDisposable
                         if (text.startsWith('/') && text.length > 1 && text.length < 60) {
                             var candidate = text.substring(1).trim();
                             candidate = candidate.split('\n')[0].trim();
-                            candidate = candidate.split('Sat˝c˝ya')[0].trim();
+                            candidate = candidate.split('SatÔøΩcÔøΩya')[0].trim();
                             
                             if (candidate && candidate.length > 1 && candidate.length < 50 &&
                                 !candidate.match(/^[0-9]/) && !candidate.includes('TL')) {
@@ -2026,7 +2133,10 @@ public class AkakceScraper : IDisposable
             {
                 var names = System.Text.Json.JsonSerializer.Deserialize<List<string>>(sellerNamesJson.ToString()!);
                 
-                if (names != null && names.Count > 0 && names.Count == product.Sellers.Count)
+                // Only require that the DOM has AT LEAST as many rows as parsed sellers.
+                // Requiring an exact match silently disabled enrichment whenever the
+                // "show more prices" click grew the DOM beyond the JSON-LD offer count.
+                if (names != null && names.Count > 0 && names.Count >= product.Sellers.Count)
                 {
                     int enrichedCount = 0;
                     foreach (var seller in product.Sellers)
@@ -2052,16 +2162,6 @@ public class AkakceScraper : IDisposable
         }
         
         await Task.CompletedTask;
-    }
-
-    private int CountJsonArray(string json)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            return doc.RootElement.GetArrayLength();
-        }
-        catch { return 0; }
     }
 
     private string FormatTurkishPrice(decimal price)
@@ -2309,89 +2409,31 @@ public class AkakceScraper : IDisposable
                 }
                 
                 var jsExecutor = (IJavaScriptExecutor)_driver!;
-                for (int i = 1; i <= 5; i++)
+                await ScrollListingPage(jsExecutor);
+
+                foreach (var url in ExtractListingProductUrls(jsExecutor))
                 {
-                    jsExecutor.ExecuteScript($"window.scrollTo(0, document.body.scrollHeight * {i * 0.2});");
-                    await RandomDelay(300, 600);
-                }
-                
-                var urlsJson = jsExecutor.ExecuteScript(@"
-                    var urls = [];
-                    var seen = {};
-                    
-                    var productList = document.querySelector('ul#CPL') || 
-                                     document.querySelector('ul.pl_v9.qv_v9') ||
-                                     document.querySelector('ul.pl_v9');
-                    
-                    if (productList) {
-                        var productItems = productList.querySelectorAll(':scope > li[data-pr]');
-                        
-                        productItems.forEach(function(li) {
-                            var links = li.querySelectorAll('a[href]');
-                            var foundUrl = false;
-                            
-                            links.forEach(function(a) {
-                                if (foundUrl) return;
-                                
-                                var href = a.href;
-                                if (href && href.match(/,\d+\.html$/)) {
-                                    if (!seen[href]) { 
-                                        seen[href] = true; 
-                                        urls.push(href);
-                                        foundUrl = true;
-                                    }
-                                }
-                            });
-                        });
-                    }
-                    
-                    if (urls.length === 0) {
-                        document.querySelectorAll('ul.pl_v9 > li[data-pr] a[href]').forEach(function(a) {
-                            var href = a.href;
-                            if (href && href.match(/,\d+\.html$/) && !seen[href]) {
-                                seen[href] = true;
-                                urls.push(href);
-                            }
-                        });
-                    }
-                    
-                    return JSON.stringify(urls);
-                ");
-                
-                if (urlsJson != null && !string.IsNullOrEmpty(urlsJson.ToString()))
-                {
-                    var urls = System.Text.Json.JsonSerializer.Deserialize<List<string>>(urlsJson.ToString()!);
-                    
-                    if (urls != null)
+                    if (productUrls.Count >= maxProducts) break;
+
+                    if (IsValidAkakceUrl(url) && !productUrls.Contains(url))
                     {
-                        foreach (var url in urls)
-                        {
-                            if (productUrls.Count >= maxProducts) break;
-                            
-                            if (IsValidAkakceUrl(url) && !productUrls.Contains(url))
-                            {
-                                productUrls.Add(url);
-                            }
-                        }
+                        productUrls.Add(url);
                     }
                 }
-                
+
                 if (productUrls.Count >= maxProducts)
                 {
                     break;
                 }
-                
+
                 // Try to find next page
-                var nextPageUrl = jsExecutor.ExecuteScript(@"
-                    var nextLink = document.querySelector('a.p[title=""Sonraki""]') || document.querySelector('a[title=""Sonraki""]');
-                    return nextLink ? nextLink.href : null;
-                ");
-                
-                if (nextPageUrl != null && !string.IsNullOrEmpty(nextPageUrl.ToString()))
+                var nextPageUrl = FindNextPageUrl(jsExecutor);
+
+                if (!string.IsNullOrEmpty(nextPageUrl))
                 {
                     await Task.Delay(_random.Next(3000, 5000));
-                    
-                    if (await NavigateWithRetry(nextPageUrl.ToString()!, 2))
+
+                    if (await NavigateWithRetry(nextPageUrl, 2))
                     {
                         pageNumber++;
                     }
@@ -2416,6 +2458,229 @@ public class AkakceScraper : IDisposable
         }
         
         return productUrls;
+    }
+
+    /// <summary>
+    /// Run a keyword search on Akakce and collect the top product URLs from the result list.
+    /// Walks "Sonraki" pagination until maxProducts URLs are collected (search result pages
+    /// use the same listing markup as category pages).
+    /// </summary>
+    public async Task<List<string>> GetProductUrlsFromSearchAsync(
+        string keyword,
+        int maxProducts = 50,
+        Func<int, string, string, Task>? onProgress = null)
+    {
+        var productUrls = new List<string>();
+
+        if (string.IsNullOrWhiteSpace(keyword))
+        {
+            return productUrls;
+        }
+
+        try
+        {
+            if (!IsDriverAlive() && !await TryConnectToExistingEdgeAsync())
+            {
+                InitializeDriver();
+            }
+
+            if (_driver == null)
+            {
+                if (onProgress != null)
+                {
+                    await onProgress(5, "‚ùå No Edge browser available for searching", "error");
+                }
+                return productUrls;
+            }
+
+            var searchUrl = BuildSearchUrl(keyword);
+
+            if (onProgress != null)
+            {
+                await onProgress(5, $"üîç Searching Akakce for \"{keyword}\"...", "info");
+            }
+
+            if (!await NavigateWithRetry(searchUrl))
+            {
+                _cloudflareDetected = true;
+                if (onProgress != null)
+                {
+                    await onProgress(10, $"‚ùå Search page blocked after retries: \"{keyword}\"", "error");
+                }
+                return productUrls;
+            }
+
+            // A single strong match redirects straight to the product page
+            var currentUrl = _driver.Url ?? "";
+            if (IsProductUrl(currentUrl))
+            {
+                productUrls.Add(currentUrl);
+                if (onProgress != null)
+                {
+                    await onProgress(15, $"‚úÖ \"{keyword}\" matched a single product directly", "success");
+                }
+                return productUrls;
+            }
+
+            int pageNumber = 1;
+            int maxPages = 20;
+
+            while (productUrls.Count < maxProducts && pageNumber <= maxPages)
+            {
+                var jsExecutor = (IJavaScriptExecutor)_driver!;
+                await ScrollListingPage(jsExecutor);
+
+                foreach (var url in ExtractListingProductUrls(jsExecutor))
+                {
+                    if (productUrls.Count >= maxProducts) break;
+
+                    if (IsValidAkakceUrl(url) && !productUrls.Contains(url))
+                    {
+                        productUrls.Add(url);
+                    }
+                }
+
+                if (onProgress != null)
+                {
+                    await onProgress(10, $"üìÑ \"{keyword}\" page {pageNumber}: {productUrls.Count}/{maxProducts} product link(s)", "info");
+                }
+
+                if (productUrls.Count >= maxProducts)
+                {
+                    break;
+                }
+
+                var nextPageUrl = FindNextPageUrl(jsExecutor);
+
+                if (string.IsNullOrEmpty(nextPageUrl))
+                {
+                    break;
+                }
+
+                await Task.Delay(_random.Next(3000, 5000));
+
+                if (!await NavigateWithRetry(nextPageUrl, 2))
+                {
+                    break;
+                }
+
+                pageNumber++;
+            }
+
+            if (onProgress != null)
+            {
+                await onProgress(15,
+                    $"‚úÖ \"{keyword}\": {productUrls.Count} product URL(s) collected",
+                    productUrls.Count > 0 ? "success" : "warning");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (onProgress != null)
+            {
+                await onProgress(15, $"‚ùå Search failed for \"{keyword}\": {ex.Message}", "error");
+            }
+        }
+
+        return productUrls;
+    }
+
+    /// <summary>
+    /// Akakce search URL for a keyword. Unlike the single-product name search, the whole
+    /// keyword is used verbatim - the user pasted exactly what they want searched.
+    /// </summary>
+    public static string BuildSearchUrl(string keyword) =>
+        $"{BaseUrl}/arama/?q={System.Net.WebUtility.UrlEncode(keyword.Trim())}";
+
+    /// <summary>
+    /// Scroll a listing page in steps so lazily loaded product rows render.
+    /// </summary>
+    private static async Task ScrollListingPage(IJavaScriptExecutor jsExecutor)
+    {
+        for (int i = 1; i <= 5; i++)
+        {
+            jsExecutor.ExecuteScript($"window.scrollTo(0, document.body.scrollHeight * {i * 0.2});");
+            await RandomDelay(300, 600);
+        }
+    }
+
+    /// <summary>
+    /// Extract product URLs from the current listing page (category or search results).
+    /// </summary>
+    private static List<string> ExtractListingProductUrls(IJavaScriptExecutor jsExecutor)
+    {
+        var urlsJson = jsExecutor.ExecuteScript(@"
+            var urls = [];
+            var seen = {};
+
+            var productList = document.querySelector('ul#CPL') ||
+                             document.querySelector('ul.pl_v9.qv_v9') ||
+                             document.querySelector('ul.pl_v9');
+
+            if (productList) {
+                var productItems = productList.querySelectorAll(':scope > li[data-pr]');
+
+                productItems.forEach(function(li) {
+                    var links = li.querySelectorAll('a[href]');
+                    var foundUrl = false;
+
+                    links.forEach(function(a) {
+                        if (foundUrl) return;
+
+                        var href = a.href;
+                        if (href && href.match(/,\d+\.html$/)) {
+                            if (!seen[href]) {
+                                seen[href] = true;
+                                urls.push(href);
+                                foundUrl = true;
+                            }
+                        }
+                    });
+                });
+            }
+
+            if (urls.length === 0) {
+                document.querySelectorAll('ul.pl_v9 > li[data-pr] a[href]').forEach(function(a) {
+                    var href = a.href;
+                    if (href && href.match(/,\d+\.html$/) && !seen[href]) {
+                        seen[href] = true;
+                        urls.push(href);
+                    }
+                });
+            }
+
+            return JSON.stringify(urls);
+        ");
+
+        if (urlsJson == null || string.IsNullOrEmpty(urlsJson.ToString()))
+        {
+            return new List<string>();
+        }
+
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<List<string>>(urlsJson.ToString()!) ?? new List<string>();
+        }
+        catch
+        {
+            return new List<string>();
+        }
+    }
+
+    /// <summary>
+    /// Resolve the "next page" link of the current listing page, if there is one.
+    /// </summary>
+    private static string? FindNextPageUrl(IJavaScriptExecutor jsExecutor)
+    {
+        var nextPageUrl = jsExecutor.ExecuteScript(@"
+            var nextLink = document.querySelector('a.p[title=""Sonraki""]') ||
+                           document.querySelector('a[title=""Sonraki""]') ||
+                           document.querySelector('a[rel=""next""]');
+            return nextLink ? nextLink.href : null;
+        ");
+
+        var url = nextPageUrl?.ToString();
+        return string.IsNullOrWhiteSpace(url) ? null : url;
     }
 
     public void Dispose()
