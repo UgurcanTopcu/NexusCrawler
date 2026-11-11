@@ -1,8 +1,6 @@
-using HtmlAgilityPack;
 using OfficeOpenXml;
 using Scrapper.Models;
 using System.Collections.Concurrent;
-using System.Text.RegularExpressions;
 
 namespace Scrapper.Services;
 
@@ -205,59 +203,14 @@ public class HepsiburadaProductSearchService
         var searchUrl = $"https://www.hepsiburada.com/ara?q={Uri.EscapeDataString(productName)}";
         var html = await GetPageHtmlAsync(searchUrl, cancellationToken);
 
-        if (html.Contains("Aramana uygun ürün bulunamadý", StringComparison.OrdinalIgnoreCase) ||
+        if (html.Contains("Aramana uygun ï¿½rï¿½n bulunamadï¿½", StringComparison.OrdinalIgnoreCase) ||
             html.Contains("no-result-view", StringComparison.OrdinalIgnoreCase) ||
-            html.Contains("Aradýðýn ürünü bulamadýk", StringComparison.OrdinalIgnoreCase))
+            html.Contains("Aradï¿½ï¿½ï¿½n ï¿½rï¿½nï¿½ bulamadï¿½k", StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
 
-        var htmlDoc = new HtmlDocument();
-        htmlDoc.LoadHtml(html);
-
-        var productUrl = ExtractFirstProductUrl(htmlDoc);
-        if (string.IsNullOrEmpty(productUrl))
-            return null;
-
-        if (productUrl.StartsWith('/'))
-            productUrl = "https://www.hepsiburada.com" + productUrl;
-
-        return productUrl.Split('?')[0].Split('#')[0];
-    }
-
-    private static string? ExtractFirstProductUrl(HtmlDocument htmlDoc)
-    {
-        var productLinks = htmlDoc.DocumentNode.SelectNodes("//a[contains(@href, '-pm-') or contains(@href, '-p-')]");
-        if (productLinks != null)
-        {
-            foreach (var link in productLinks)
-            {
-                var href = link.GetAttributeValue("href", "");
-                if (!string.IsNullOrWhiteSpace(href) &&
-                    !href.Contains("adservice", StringComparison.OrdinalIgnoreCase) &&
-                    Regex.IsMatch(href, @"-pm?-[A-Z0-9]+", RegexOptions.IgnoreCase))
-                {
-                    return href;
-                }
-            }
-        }
-
-        var allLinks = htmlDoc.DocumentNode.SelectNodes("//a[@href]");
-        if (allLinks == null)
-            return null;
-
-        foreach (var link in allLinks)
-        {
-            var href = link.GetAttributeValue("href", "");
-            if (!string.IsNullOrWhiteSpace(href) &&
-                !href.Contains("adservice", StringComparison.OrdinalIgnoreCase) &&
-                Regex.IsMatch(href, @"-pm?-[A-Z0-9]+", RegexOptions.IgnoreCase))
-            {
-                return href;
-            }
-        }
-
-        return null;
+        return HepsiburadaSearchResultParser.FindFirstProductUrl(html);
     }
 
     private async Task<string> GetPageHtmlAsync(string url, CancellationToken cancellationToken)
@@ -292,9 +245,9 @@ public class HepsiburadaProductSearchService
         int startRow = 1;
         var firstCell = worksheet.Cells[1, 1].Value?.ToString()?.Trim() ?? string.Empty;
         if (firstCell.Equals("Product Name", StringComparison.OrdinalIgnoreCase) ||
-            firstCell.Equals("Ürün Adý", StringComparison.OrdinalIgnoreCase) ||
+            firstCell.Equals("ï¿½rï¿½n Adï¿½", StringComparison.OrdinalIgnoreCase) ||
             firstCell.Equals("Name", StringComparison.OrdinalIgnoreCase) ||
-            firstCell.Equals("Ürün", StringComparison.OrdinalIgnoreCase))
+            firstCell.Equals("ï¿½rï¿½n", StringComparison.OrdinalIgnoreCase))
         {
             startRow = 2;
         }

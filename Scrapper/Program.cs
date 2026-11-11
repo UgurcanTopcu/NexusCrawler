@@ -24,6 +24,7 @@ builder.Services.AddSingleton<AkakcePriceComparisonV2Service>();
 builder.Services.AddSingleton<PriceIndexService>();
 builder.Services.AddSingleton<HepsiburadaBarcodeSearchService>();
 builder.Services.AddSingleton<HepsiburadaProductSearchService>();
+builder.Services.AddSingleton<HepsiburadaBarcodeProductScrapeService>();
 
 builder.Services.AddSingleton<BulkImageExcelReader>();
 builder.Services.AddSingleton<BulkImageProcessingService>();
@@ -758,6 +759,47 @@ app.MapPost("/api/hepsiburada-barcode/search", async (HttpRequest request, Hepsi
     }, "text/event-stream");
 });
 
+// Hepsiburada barcode product scrape - barcode from Excel, then scrape the matched product page
+app.MapPost("/api/hepsiburada-barcode-product/search", async (HttpRequest request, HepsiburadaBarcodeProductScrapeService scrapeService) =>
+{
+    return Results.Stream(async (stream) =>
+    {
+        var writer = new StreamWriter(stream);
+
+        try
+        {
+            var form = await request.ReadFormAsync();
+            var file = form.Files.GetFile("file");
+            var sessionId = form["sessionId"].ToString();
+            var processImages = form["processImages"].ToString() == "true";
+            var excludePrice = form["excludePrice"].ToString() == "true";
+            var verifyBarcode = form["verifyBarcode"].ToString() == "true";
+
+            if (file == null || file.Length == 0)
+            {
+                await SseHelper.SendNoFileErrorAsync(writer);
+                return;
+            }
+
+            using var memoryStream = await SseHelper.ReadFileToMemoryStreamAsync(file);
+
+            await scrapeService.ScrapeBarcodeProductsFromExcelAsync(
+                memoryStream,
+                processImages,
+                excludePrice,
+                verifyBarcode,
+                SseHelper.CreateProgressCallback(writer),
+                sessionId,
+                file.FileName
+            );
+        }
+        catch (Exception ex)
+        {
+            await SseHelper.SendErrorAsync(writer, ex.Message);
+        }
+    }, "text/event-stream");
+});
+
 // Download endpoint — checks working directory and PriceIndexData subfolder
 app.MapGet("/api/download/{fileName}", (string fileName) =>
 {
@@ -823,6 +865,14 @@ app.MapPost("/api/hepsiburada-product/stop", (HttpRequest request) =>
     return Results.Ok(new { message = "Stop signal sent" });
 });
 
+app.MapPost("/api/hepsiburada-barcode-product/stop", (HttpRequest request) =>
+{
+    var sessionId = request.Query["sessionId"].ToString();
+    HepsiburadaBarcodeProductScrapeService.StopSession(sessionId);
+    Console.WriteLine($"[API] Hepsiburada barcode product stop requested for session: {sessionId}");
+    return Results.Ok(new { message = "Stop signal sent" });
+});
+
 // ============================================
 // PAGE ROUTES - Serve HTML from wwwroot/pages
 // ============================================
@@ -858,6 +908,13 @@ app.MapGet("/hepsiburada-barcode", async (IWebHostEnvironment env) =>
 app.MapGet("/hepsiburada-product-search", async (IWebHostEnvironment env) =>
 {
     var filePath = Path.Combine(env.WebRootPath, "pages", "hepsiburada-product-search.html");
+    var content = await File.ReadAllTextAsync(filePath);
+    return Results.Content(content, "text/html; charset=utf-8");
+});
+
+app.MapGet("/hepsiburada-barcode-product", async (IWebHostEnvironment env) =>
+{
+    var filePath = Path.Combine(env.WebRootPath, "pages", "hepsiburada-barcode-product.html");
     var content = await File.ReadAllTextAsync(filePath);
     return Results.Content(content, "text/html; charset=utf-8");
 });
@@ -904,6 +961,7 @@ Console.WriteLine("   - Price Index: http://localhost:5000/price-index");
 Console.WriteLine("   - Retail vs Marketplace: http://localhost:5000/retail-vs-marketplace");
 Console.WriteLine("   - Bulk Image Uploader: http://localhost:5000/bulk-image");
 Console.WriteLine("   - Hepsiburada Product Search: http://localhost:5000/hepsiburada-product-search");
+Console.WriteLine("   - Hepsiburada Barcode Product Scrape: http://localhost:5000/hepsiburada-barcode-product");
 Console.WriteLine("Press Ctrl+C to stop the server");
 
 app.Run("http://localhost:5000");

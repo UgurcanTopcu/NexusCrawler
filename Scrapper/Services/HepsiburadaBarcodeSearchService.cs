@@ -50,7 +50,7 @@ public class HepsiburadaBarcodeSearchService
         {
             await onProgress(1, "📂 Reading Excel file...", "info");
 
-            var barcodes = ReadBarcodesFromExcel(excelStream);
+            var barcodes = BarcodeExcelReader.ReadBarcodes(excelStream);
 
             if (barcodes.Count == 0)
             {
@@ -447,48 +447,6 @@ public class HepsiburadaBarcodeSearchService
         var response = await _httpClient.GetAsync(apiUrl, cancellationToken);
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadAsStringAsync(cancellationToken);
-    }
-
-    private List<string> ReadBarcodesFromExcel(Stream excelStream)
-    {
-        var barcodes = new List<string>();
-
-        try
-        {
-            using var package = new ExcelPackage(excelStream);
-            var worksheet = package.Workbook.Worksheets.FirstOrDefault();
-
-            if (worksheet == null)
-                return barcodes;
-
-            var rowCount = worksheet.Dimension?.Rows ?? 0;
-            int startRow = 1;
-            var firstCell = worksheet.Cells[1, 1].Value?.ToString()?.Trim()?.ToLower() ?? "";
-            if (firstCell == "barcode" || firstCell == "barkod" || firstCell == "ean" || firstCell == "upc" || firstCell == "gtin")
-                startRow = 2;
-
-            for (int row = startRow; row <= rowCount; row++)
-            {
-                var cellValue = worksheet.Cells[row, 1].Value?.ToString()?.Trim();
-
-                if (!string.IsNullOrWhiteSpace(cellValue))
-                {
-                    var individualBarcodes = cellValue.Split('|', StringSplitOptions.RemoveEmptyEntries);
-                    
-                    foreach (var barcode in individualBarcodes)
-                    {
-                        var cleanBarcode = barcode.Trim().Replace(" ", "").Replace("-", "");
-                        
-                        // Skip barcodes with less than 10 characters (invalid/incomplete barcodes)
-                        if (!string.IsNullOrWhiteSpace(cleanBarcode) && cleanBarcode.Length >= 10)
-                            barcodes.Add(cleanBarcode);
-                    }
-                }
-            }
-        }
-        catch { }
-
-        return barcodes;
     }
 
     private void ExportResultsToExcel(List<BarcodeSearchResult> results, string filePath)
