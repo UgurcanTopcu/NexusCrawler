@@ -23,6 +23,7 @@ builder.Services.AddSingleton<AkakceHttpSearchService>();
 builder.Services.AddSingleton<AkakcePriceComparisonV2Service>();
 builder.Services.AddSingleton<PriceIndexService>();
 builder.Services.AddSingleton<HepsiburadaBarcodeSearchService>();
+builder.Services.AddSingleton<HepsiburadaSellerProductCountService>();
 builder.Services.AddSingleton<HepsiburadaProductSearchService>();
 builder.Services.AddSingleton<HepsiburadaBarcodeProductScrapeService>();
 
@@ -759,6 +760,82 @@ app.MapPost("/api/hepsiburada-barcode/search", async (HttpRequest request, Hepsi
     }, "text/event-stream");
 });
 
+// Hepsiburada seller product count - seller names from Excel, read "N ürün listeleniyor" from each store's "Tüm ürünler" tab
+app.MapPost("/api/hepsiburada-seller-count/search", async (HttpRequest request, HepsiburadaSellerProductCountService sellerService) =>
+{
+    return Results.Stream(async (stream) =>
+    {
+        var writer = new StreamWriter(stream);
+
+        try
+        {
+            var form = await request.ReadFormAsync();
+            var file = form.Files.GetFile("file");
+            var sessionId = form["sessionId"].ToString();
+
+            if (file == null || file.Length == 0)
+            {
+                await SseHelper.SendNoFileErrorAsync(writer);
+                return;
+            }
+
+            using var memoryStream = await SseHelper.ReadFileToMemoryStreamAsync(file);
+
+            await sellerService.SearchSellersFromExcelAsync(
+                memoryStream,
+                SseHelper.CreateProgressCallback(writer),
+                sessionId,
+                file.FileName
+            );
+        }
+        catch (Exception ex)
+        {
+            await SseHelper.SendErrorAsync(writer, ex.Message);
+        }
+    }, "text/event-stream");
+});
+
+// Background run: keeps going when the page is closed. The page polls /status and can re-attach via /active.
+app.MapPost("/api/hepsiburada-seller-count/start", async (HttpRequest request, HepsiburadaSellerProductCountService sellerService) =>
+{
+    var form = await request.ReadFormAsync();
+    var file = form.Files.GetFile("file");
+    var previous = form.Files.GetFile("previous");
+
+    if (file == null || file.Length == 0)
+        return Results.BadRequest(new { error = "No file uploaded" });
+
+    var excel = await SseHelper.ReadFileToMemoryStreamAsync(file);
+    MemoryStream? prevStream = previous is { Length: > 0 } ? await SseHelper.ReadFileToMemoryStreamAsync(previous) : null;
+
+    var (jobId, alreadyRunning) = sellerService.StartJob(excel, prevStream, file.FileName);
+    if (alreadyRunning)
+    {
+        excel.Dispose();
+        prevStream?.Dispose();
+    }
+    return Results.Ok(new { jobId, alreadyRunning });
+});
+
+app.MapGet("/api/hepsiburada-seller-count/status", (string jobId, int since) =>
+{
+    var job = HepsiburadaSellerProductCountService.GetJob(jobId);
+    if (job == null) return Results.NotFound(new { error = "Job not found" });
+    var (entries, next) = job.Since(since);
+    return Results.Ok(new { done = job.Done, progress = job.Progress, next, entries });
+});
+
+app.MapGet("/api/hepsiburada-seller-count/active", () =>
+    Results.Ok(new { jobId = HepsiburadaSellerProductCountService.ActiveJobId }));
+
+app.MapPost("/api/hepsiburada-seller-count/stop", (HttpRequest request) =>
+{
+    var sessionId = request.Query["sessionId"].ToString();
+    HepsiburadaSellerProductCountService.StopSession(sessionId);
+    Console.WriteLine($"[API] Hepsiburada seller count stop requested for session: {sessionId}");
+    return Results.Ok(new { message = "Stop signal sent" });
+});
+
 // Hepsiburada barcode product scrape - barcode from Excel, then scrape the matched product page
 app.MapPost("/api/hepsiburada-barcode-product/search", async (HttpRequest request, HepsiburadaBarcodeProductScrapeService scrapeService) =>
 {
@@ -901,6 +978,13 @@ app.MapGet("/akakce-search", async (IWebHostEnvironment env) =>
 app.MapGet("/hepsiburada-barcode", async (IWebHostEnvironment env) =>
 {
     var filePath = Path.Combine(env.WebRootPath, "pages", "hepsiburada-barcode.html");
+    var content = await File.ReadAllTextAsync(filePath);
+    return Results.Content(content, "text/html; charset=utf-8");
+});
+
+app.MapGet("/hepsiburada-seller-count", async (IWebHostEnvironment env) =>
+{
+    var filePath = Path.Combine(env.WebRootPath, "pages", "hepsiburada-seller-count.html");
     var content = await File.ReadAllTextAsync(filePath);
     return Results.Content(content, "text/html; charset=utf-8");
 });
