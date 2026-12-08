@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -234,13 +234,14 @@
                     </div>
                     <div class="resume-box" style="margin-top:16px;padding:12px 14px;border:1px dashed rgba(139,92,246,0.4);border-radius:10px;font-size:13px;color:#cbd5e1;">
                         <div style="margin-bottom:6px;font-weight:600;">♻️ Resume (optional): previous result / checkpoint Excel</div>
-                        <div style="color:#94a3b8;margin-bottom:8px;">Sellers already marked <b>OK</b> in this file are skipped; the final Excel contains everything.</div>
+                        <div style="color:#94a3b8;margin-bottom:8px;">Verified <b>OK</b> rows in this file are skipped. OK rows with a missing rating, a mismatching or multi-line store name, or a "kontrol et" note are checked again. The final Excel contains everything.</div>
                         <input type="file" id="prevInput" accept=".xlsx,.xls" style="color:#e2e8f0;">
                     </div>
                     <div class="info-pills">
                         <div class="pill"><span>📊</span> Column A = Seller names</div>
-                        <div class="pill"><span>🌐</span> Scrape.do + Chrome fallback</div>
-                        <div class="pill"><span>📦</span> Reads &quot;N ürün listeleniyor&quot;</div>
+                        <div class="pill"><span>🌐</span> URL variants → AI (Claude web search) → Chrome search</div>
+                        <div class="pill"><span>📦</span> Product count + seller rating</div>
+                        <div class="pill"><span>✔️</span> OK only when the store name is verified</div>
                     </div>
                 </div>
             </div>
@@ -320,6 +321,7 @@
     <script>
         let sessionId = null;
         let stats = { total: 0, found: 0, notFound: 0 };
+        const sellerOutcome = new Map(); // seller -> latest result is OK
 
         const uploadArea = document.getElementById('uploadArea');
         const fileInput = document.getElementById('fileInput');
@@ -386,17 +388,17 @@
             logBody.scrollTop = logBody.scrollHeight;
 
             // Parse progress messages to update stats
-            // Format: "[X/Y] barcode: Found/Not Found"
-            const match = message.match(/\[(\d+)\/(\d+)\]/);
+            // Format: "[X/Y] Seller: ..." - a seller can be reported by several phases
+            // (URL -> AI -> Chrome), so the latest result per seller counts.
+            const match = message.match(/\[([\d.,]+)\/([\d.,]+)\]\s+(.+?):\s/);
             if (match) {
-                stats.total = parseInt(match[2]);
-                const current = parseInt(match[1]);
-                
-                // Count based on message type
-                if (type === 'success') {
-                    stats.found++;
-                } else if (type === 'warning' || type === 'error') {
-                    stats.notFound++;
+                const total = parseInt(match[2].replace(/[.,]/g, ''));
+                if (total > stats.total) stats.total = total;
+                if (type === 'success' || type === 'warning' || type === 'error') {
+                    sellerOutcome.set(match[3], type === 'success');
+                    const values = [...sellerOutcome.values()];
+                    stats.found = values.filter(v => v).length;
+                    stats.notFound = values.length - stats.found;
                 }
                 updateStats();
             }
@@ -415,6 +417,7 @@
             if (!file) return addLog('Please select a file', 'error');
 
             stats = { total: 0, found: 0, notFound: 0 };
+            sellerOutcome.clear();
             updateStats();
             document.getElementById('downloadSection').classList.remove('show');
             clearLog();
@@ -524,6 +527,7 @@
             removeFile();
             clearLog();
             stats = { total: 0, found: 0, notFound: 0 };
+            sellerOutcome.clear();
             updateStats();
             document.getElementById('progressBar').style.width = '0%';
             document.getElementById('progressPercent').textContent = '0%';

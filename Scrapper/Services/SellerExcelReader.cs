@@ -1,4 +1,5 @@
 ﻿using OfficeOpenXml;
+using C = Scrapper.Services.HepsiburadaSellerProductCountService.Columns;
 
 namespace Scrapper.Services;
 
@@ -42,38 +43,77 @@ public static class SellerExcelReader
     }
 
     /// <summary>
-    /// Reads a previous result/checkpoint workbook written by this tool
-    /// (A Satıcı | B Mağaza Adı | C Ürün Sayısı | D Durum | E Mağaza URL) and returns only the rows
-    /// whose Durum starts with "OK" and that have a numeric count - those can be skipped on a re-run.
+    /// Reads a previous result/checkpoint workbook. Columns are found by their header titles, so both the old
+    /// 5-column layout and the current one (with ratings, Yöntem, Eşleşme, Detay) work.
+    /// Returns the rows that can be skipped on a re-run, plus how many "OK" rows were rejected for re-checking.
+    /// An OK row is trusted only when it has a numeric count, a seller rating, a single-line store name that
+    /// matches the seller (exact / generic-word difference) or was AI-confirmed, and no "kontrol et" note.
     /// </summary>
-    public static Dictionary<string, SellerProductCountResult> ReadPreviousResults(Stream excelStream)
+    public static (Dictionary<string, SellerProductCountResult> Trusted, int Recheck) ReadPreviousResults(Stream excelStream)
     {
         var map = new Dictionary<string, SellerProductCountResult>(StringComparer.OrdinalIgnoreCase);
+        var recheck = 0;
 
         using var package = new ExcelPackage(excelStream);
         var ws = package.Workbook.Worksheets.FirstOrDefault();
-        if (ws == null) return map;
+        if (ws == null || ws.Dimension == null) return (map, 0);
 
-        var rows = ws.Dimension?.Rows ?? 0;
-        for (int row = 2; row <= rows; row++)
+        var cols = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int c = 1; c <= ws.Dimension.Columns; c++)
         {
-            var seller = ws.Cells[row, 1].Value?.ToString()?.Trim();
-            var status = ws.Cells[row, 4].Value?.ToString()?.Trim() ?? "";
+            var h = ws.Cells[1, c].Value?.ToString()?.Trim();
+            if (!string.IsNullOrEmpty(h) && !cols.ContainsKey(h)) cols[h] = c;
+        }
+        int Col(string name, int fallback = -1) => cols.TryGetValue(name, out var c) ? c : fallback;
+        string? Cell(int row, int col) => col > 0 ? ws.Cells[row, col].Value?.ToString()?.Trim() : null;
+
+        // the old layout without headers we know falls back to A/B/C/D/E
+        int cSeller = Col(C.Seller, 1), cStore = Col(C.StoreName, 2), cCount = Col(C.ProductCount, 3);
+        int cStatus = Col(C.Status, cols.Count <= 5 ? 4 : -1), cUrl = Col(C.StoreUrl, cols.Count <= 5 ? 5 : -1);
+        int cRating = Col(C.SellerRating), cRatingCount = Col(C.SellerRatingCount), cProdAvg = Col(C.ProductRatingAvg);
+        int cMethod = Col(C.Method), cMatch = Col(C.MatchType), cDetail = Col(C.Detail);
+        if (cStatus < 0) return (map, 0);
+
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        static double? Num(string? s) =>
+            double.TryParse(s?.Replace(',', '.'), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : null;
+
+        for (int row = 2; row <= ws.Dimension.Rows; row++)
+        {
+            var seller = Cell(row, cSeller);
+            var status = Cell(row, cStatus) ?? "";
             if (string.IsNullOrWhiteSpace(seller) || !status.StartsWith("OK", StringComparison.OrdinalIgnoreCase))
                 continue;
-            if (!int.TryParse(Convert.ToString(ws.Cells[row, 3].Value, System.Globalization.CultureInfo.InvariantCulture), out var count))
-                continue;
+
+            var storeName = cStore > 0 ? ws.Cells[row, cStore].Value?.ToString() : null; // untrimmed: keep line breaks visible
+            var matchType = Cell(row, cMatch);
+            var countOk = int.TryParse(Convert.ToString(ws.Cells[row, cCount].Value, inv), out var count);
+            var rating = Num(Cell(row, cRating));
+
+            var nameOk = matchType == HepsiburadaSellerProductCountService.MatchAiConfirmed
+                         || SellerNameMatcher.IsTrusted(SellerNameMatcher.Classify(seller, storeName));
+            var suspicious = !countOk
+                             || !rating.HasValue                               // no rating yet: fetch it
+                             || status.Contains("kontrol", StringComparison.OrdinalIgnoreCase)
+                             || !nameOk;                                       // also catches multi-line names
+            if (suspicious) { recheck++; continue; }
 
             map[seller] = new SellerProductCountResult
             {
                 Seller = seller,
-                StoreName = ws.Cells[row, 2].Value?.ToString(),
+                StoreName = storeName?.Trim(),
                 ProductCount = count,
+                SellerRating = rating,
+                SellerRatingCount = (int?)Num(Cell(row, cRatingCount)),
+                ProductRatingAvg = Num(Cell(row, cProdAvg)),
                 Status = status,
-                StoreUrl = ws.Cells[row, 5].Value?.ToString()
+                StoreUrl = Cell(row, cUrl),
+                Method = Cell(row, cMethod) is { Length: > 0 } m ? m : HepsiburadaSellerProductCountService.MethodPrevious,
+                MatchType = matchType is { Length: > 0 } ? matchType : SellerNameMatcher.Label(SellerNameMatcher.Classify(seller, storeName)),
+                Detail = Cell(row, cDetail) is { Length: > 0 } d ? d : "Önceki çalışmadan alındı"
             };
         }
 
-        return map;
+        return (map, recheck);
     }
 }

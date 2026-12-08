@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Anthropic" Version="13.18.0" />
     <PackageReference Include="EPPlus" Version="7.5.2" />
     <PackageReference Include="FluentFTP" Version="51.0.0" />
     <PackageReference Include="HtmlAgilityPack" Version="1.12.4" />

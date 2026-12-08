@@ -4,15 +4,20 @@ using OpenQA.Selenium.Chrome;
 using OpenQA.Selenium.Support.UI;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace Scrapper.Services;
 
 /// <summary>
-/// For each seller name (Excel column A): search on hepsiburada.com, click the "Mağaza"
-/// suggestion, open the "Tüm ürünler" tab and read "N ürün listeleniyor".
-/// Phase 1: seller name -> /magaza/{slug}?tab=allproducts fetched through Scrape.do (fast, parallel).
-/// Phase 2: sellers phase 1 could not resolve are retried with real Chrome via Selenium (search + click flow).
+/// For each seller name (Excel column A) find the seller's Hepsiburada store and read its product count
+/// ("N ürün listeleniyor" on the "Tüm ürünler" tab) and seller rating.
+/// Phase 1: slug variants of the seller name -> /magaza/{slug}?tab=allproducts through Scrape.do (parallel).
+/// Phase 2: sellers not resolved there -> Claude with web search finds the store; every candidate is opened and its
+///          real store name is checked against the seller name (AI confirms partial matches).
+/// Phase 3: only when the AI named a store whose page could not be opened -> Chrome types that name into the
+///          Hepsiburada search box and takes the "Mağaza" suggestion; the opened store is checked the same way.
+/// A row is "OK" only after its store name is verified.
 /// </summary>
 public class HepsiburadaSellerProductCountService
 {
@@ -20,13 +25,20 @@ public class HepsiburadaSellerProductCountService
     private static readonly Random _random = new();
 
     private const string HomeUrl = "https://www.hepsiburada.com";
-    private const int ScrapeDoParallelism = 10;     // phase 1: parallel Scrape.do requests
-    private const int SeleniumFallbackWindows = 2;  // phase 2: Chrome windows, only for sellers phase 1 could not resolve
-    private const bool Headless = false;    // visible Chrome window so you can watch it (phase 2 only)
+    private const int ScrapeDoParallelism = 10;     // phase 1
+    private const int AiParallelism = 3;            // phase 2
+    private const int SeleniumFallbackWindows = 2;  // phase 3
+    private const bool Headless = false;            // visible Chrome window (phase 3 only)
     private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(90) };
     private readonly Scrapper.Models.ScrapeDoConfig _config = new();
     private const int MaxAttempts = 3;
     private const int CheckpointEvery = 25;
+
+    public const string MethodSlug = "URL varyantı";
+    public const string MethodAi = "AI web arama";
+    public const string MethodAiChrome = "AI + Hepsiburada arama (Chrome)";
+    public const string MethodPrevious = "Önceki çalışma";
+    public const string MatchAiConfirmed = "AI onaylı";
 
     static HepsiburadaSellerProductCountService()
     {
@@ -37,6 +49,17 @@ public class HepsiburadaSellerProductCountService
     {
         if (_sessions.TryRemove(sessionId, out var cts))
             cts.Cancel();
+    }
+
+    /// <summary>Per-seller state carried between the phases; not exported.</summary>
+    private sealed class SellerWork
+    {
+        public required SellerProductCountResult Result;
+        public readonly List<string> TriedSlugs = new();
+        public readonly List<string> Steps = new();
+        public StorePage? PartialCandidate;   // store found by slug whose name only partially matches
+        public string? ChromeSearchName;      // AI named a store but its page could not be opened
+        public void Step(string s) => Steps.Add(s);
     }
 
     public async Task SearchSellersFromExcelAsync(
@@ -51,6 +74,7 @@ public class HepsiburadaSellerProductCountService
             _sessions[sessionId] = cts;
 
         var results = new ConcurrentDictionary<string, SellerProductCountResult>();
+        var work = new ConcurrentDictionary<string, SellerWork>();
         var driverPool = new ConcurrentQueue<IWebDriver>();
         var allDrivers = new ConcurrentBag<IWebDriver>();
         List<string> sellers = new();
@@ -67,36 +91,45 @@ public class HepsiburadaSellerProductCountService
                 return;
             }
 
-            // Resume: sellers already "OK" in a previous result/checkpoint workbook are not processed again.
+            // Resume: only verified OK rows of a previous result/checkpoint are skipped (see SellerExcelReader).
             if (previousStream != null)
             {
-                var previous = SellerExcelReader.ReadPreviousResults(previousStream);
+                var (previous, recheck) = SellerExcelReader.ReadPreviousResults(previousStream);
                 var skipped = 0;
                 foreach (var s in sellers)
                 {
                     if (previous.TryGetValue(s, out var prev)) { results[s] = prev; skipped++; }
                 }
-                await onProgress(4, $"♻️ Previous results loaded: {skipped:N0} seller(s) already OK will be skipped", "info");
+                await onProgress(4, $"♻️ Previous results: {skipped:N0} verified OK seller(s) skipped, {recheck:N0} suspicious/incomplete OK row(s) will be re-checked", "info");
                 if (skipped > 0) SaveCheckpoint(sellers, results, originalFileName);
             }
             var todo = sellers.Where(s => !results.ContainsKey(s)).ToList();
+            foreach (var s in todo)
+                work[s] = new SellerWork { Result = new SellerProductCountResult { Seller = s } };
 
-            var completed = 0;
+            var ai = new HepsiburadaStoreAiResolver();
+            await onProgress(4, ai.Enabled ? "🤖 AI store lookup: enabled (Claude + web search)" : $"🤖 {ai.DisabledReason}", ai.Enabled ? "info" : "warning");
+
             using var progressLock = new SemaphoreSlim(1, 1);
+            var reported = 0;
 
-            async Task ReportAsync(string seller, SellerProductCountResult result, int current, int total, int progress, string via)
+            async Task ReportAsync(SellerWork w, int current, int total, int progress, string via)
             {
-                var isError = result.Status.StartsWith("Error", StringComparison.OrdinalIgnoreCase);
-                var ok = result.ProductCount.HasValue && result.Status.StartsWith("OK");
+                var r = w.Result;
+                r.Detail = string.Join(" → ", w.Steps);
+                results[r.Seller] = r;
+                var isError = r.Status.StartsWith("Error", StringComparison.OrdinalIgnoreCase);
+                var ok = r.IsOk;
+                var rating = r.SellerRating.HasValue ? $", puan {r.SellerRating:0.0}" : "";
                 var msg = ok
-                    ? $"✅ [{current:N0}/{total:N0}] {seller}: {result.ProductCount:N0} products ({via})"
-                    : $"{(isError ? "⚠️" : "❌")} [{current:N0}/{total:N0}] {seller}: {result.Status} ({via})";
+                    ? $"✅ [{current:N0}/{total:N0}] {r.Seller}: {r.ProductCount:N0} products{rating} — {r.Method}, {r.MatchType} ({via})"
+                    : $"{(isError ? "⚠️" : "❌")} [{current:N0}/{total:N0}] {r.Seller}: {r.Status} ({via})";
 
                 await progressLock.WaitAsync(CancellationToken.None);
                 try
                 {
                     await onProgress(progress, msg, ok ? "success" : isError ? "error" : "warning");
-                    if (current % CheckpointEvery == 0)
+                    if (Interlocked.Increment(ref reported) % CheckpointEvery == 0)
                         SaveCheckpoint(sellers, results, originalFileName);
                 }
                 finally
@@ -105,43 +138,63 @@ public class HepsiburadaSellerProductCountService
                 }
             }
 
-            // ---- Phase 1: Scrape.do (plain HTTP, parallel, no browser, your IP is never exposed)
-            await onProgress(5, $"✅ {todo.Count:N0} of {sellers.Count:N0} sellers to process — phase 1: Scrape.do ({ScrapeDoParallelism} parallel requests)", "success");
-
+            // ---- Phase 1: slug variants via Scrape.do
+            await onProgress(5, $"✅ {todo.Count:N0} of {sellers.Count:N0} sellers to process — phase 1: store URL variants via Scrape.do ({ScrapeDoParallelism} parallel)", "success");
+            var completed = 0;
             await Parallel.ForEachAsync(
                 todo,
                 new ParallelOptions { MaxDegreeOfParallelism = ScrapeDoParallelism, CancellationToken = cts.Token },
                 async (seller, ct) =>
                 {
-                    SellerProductCountResult result;
-                    try
-                    {
-                        result = await FetchViaScrapeDoWithRetryAsync(seller, ct);
-                    }
+                    var w = work[seller];
+                    try { await ResolveBySlugAsync(w, ct); }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        result = new SellerProductCountResult { Seller = seller, Status = $"Error: {ex.Message}" };
+                        w.Result.Status = $"Error: {ex.Message}";
                     }
-
-                    results[seller] = result;
                     var current = Interlocked.Increment(ref completed);
-                    await ReportAsync(seller, result, current, todo.Count, (int)(10.0 + current * 60.0 / todo.Count), "Scrape.do");
+                    await ReportAsync(w, current, todo.Count, (int)(5.0 + current * 50.0 / todo.Count), "Scrape.do");
                 });
 
-            // ---- Phase 2: Chrome only for sellers Scrape.do could not resolve
-            var retry = todo.Where(s => !results[s].Status.StartsWith("OK")).ToList();
-            if (retry.Count > 0)
+            // ---- Phase 2: AI lookup for everything phase 1 did not verify
+            var aiTodo = todo.Where(s => !work[s].Result.IsOk).ToList();
+            if (aiTodo.Count > 0)
             {
-                var workers = Math.Min(SeleniumFallbackWindows, retry.Count);
-                await onProgress(70, $"🔁 Phase 2: {retry.Count:N0} seller(s) not resolved via Scrape.do — trying Chrome ({workers} window(s))", "info");
+                await onProgress(55, ai.Enabled
+                    ? $"🤖 Phase 2: {aiTodo.Count:N0} seller(s) not verified by URL — asking AI ({AiParallelism} parallel)"
+                    : $"🤖 Phase 2 skipped for {aiTodo.Count:N0} seller(s): {ai.DisabledReason}", "info");
 
                 var completed2 = 0;
                 await Parallel.ForEachAsync(
-                    retry,
+                    aiTodo,
+                    new ParallelOptions { MaxDegreeOfParallelism = ai.Enabled ? AiParallelism : 1, CancellationToken = cts.Token },
+                    async (seller, ct) =>
+                    {
+                        var w = work[seller];
+                        try { await ResolveWithAiAsync(w, ai, ct); }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            w.Result.Status = $"Error: {ex.Message}";
+                        }
+                        var current = Interlocked.Increment(ref completed2);
+                        await ReportAsync(w, current, aiTodo.Count, (int)(55.0 + current * 30.0 / aiTodo.Count), "AI");
+                    });
+            }
+
+            // ---- Phase 3: Chrome search with the store name the AI gave
+            var chromeTodo = todo.Where(s => !work[s].Result.IsOk && work[s].ChromeSearchName != null).ToList();
+            if (chromeTodo.Count > 0)
+            {
+                var workers = Math.Min(SeleniumFallbackWindows, chromeTodo.Count);
+                await onProgress(85, $"🔁 Phase 3: {chromeTodo.Count:N0} seller(s) — AI named a store whose URL did not open; searching that name in Chrome ({workers} window(s))", "info");
+
+                var completed3 = 0;
+                await Parallel.ForEachAsync(
+                    chromeTodo,
                     new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = cts.Token },
                     async (seller, ct) =>
                     {
-                        SellerProductCountResult result;
+                        var w = work[seller];
                         IWebDriver? driver = null;
                         try
                         {
@@ -150,12 +203,11 @@ public class HepsiburadaSellerProductCountService
                                 driver = CreateDriver();
                                 allDrivers.Add(driver);
                             }
-
-                            result = await ProcessSellerWithRetryAsync(driver, seller, ct);
+                            await ResolveWithChromeAsync(driver, w, ai, ct);
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException)
                         {
-                            result = new SellerProductCountResult { Seller = seller, Status = $"Error: {ex.Message}" };
+                            w.Step($"Chrome hatası: {ex.Message}");
                             driver = null; // possibly broken; drop it instead of reusing
                         }
                         finally
@@ -163,48 +215,30 @@ public class HepsiburadaSellerProductCountService
                             if (driver != null)
                                 driverPool.Enqueue(driver);
                         }
-
-                        results[seller] = result;
-                        var current = Interlocked.Increment(ref completed2);
-                        await ReportAsync(seller, result, current, retry.Count, (int)(70.0 + current * 25.0 / retry.Count), "Chrome");
+                        var current = Interlocked.Increment(ref completed3);
+                        await ReportAsync(w, current, chromeTodo.Count, (int)(85.0 + current * 10.0 / chromeTodo.Count), "Chrome");
                     });
             }
+
+            MarkSharedStores(results.Values);
 
             await onProgress(95, $"📊 Creating Excel report for {results.Count:N0} sellers...", "info");
             var fileName = BuildFileName(originalFileName, partial: false);
             ExportToExcel(Ordered(sellers, results), Path.Combine(Directory.GetCurrentDirectory(), fileName));
 
-            var okCount = results.Values.Count(r => r.ProductCount.HasValue);
-            await onProgress(100, $"✅ Done! Count read for {okCount:N0}/{sellers.Count:N0} sellers", "success");
+            var okCount = results.Values.Count(r => r.IsOk);
+            await onProgress(100, $"✅ Done! Verified store for {okCount:N0}/{sellers.Count:N0} sellers", "success");
             await SendComplete(onProgress, fileName, okCount, sellers.Count);
         }
         catch (OperationCanceledException)
         {
             await onProgress(90, "⛔ Stopped by user", "warning");
-            if (!results.IsEmpty)
-            {
-                var fileName = BuildFileName(originalFileName, partial: true);
-                ExportToExcel(Ordered(sellers, results), Path.Combine(Directory.GetCurrentDirectory(), fileName));
-                await SendComplete(onProgress, fileName, results.Values.Count(r => r.ProductCount.HasValue), results.Count);
-            }
-            else
-            {
-                await SendComplete(onProgress, null, 0, 0);
-            }
+            await ExportPartialAsync(onProgress, sellers, results, originalFileName);
         }
         catch (Exception ex)
         {
             await onProgress(100, $"❌ Error: {ex.Message}", "error");
-            if (!results.IsEmpty)
-            {
-                var fileName = BuildFileName(originalFileName, partial: true);
-                ExportToExcel(Ordered(sellers, results), Path.Combine(Directory.GetCurrentDirectory(), fileName));
-                await SendComplete(onProgress, fileName, results.Values.Count(r => r.ProductCount.HasValue), results.Count);
-            }
-            else
-            {
-                await SendComplete(onProgress, null, 0, 0);
-            }
+            await ExportPartialAsync(onProgress, sellers, results, originalFileName);
         }
         finally
         {
@@ -218,6 +252,19 @@ public class HepsiburadaSellerProductCountService
         }
     }
 
+    private async Task ExportPartialAsync(Func<int, string, string, Task> onProgress, List<string> sellers,
+        ConcurrentDictionary<string, SellerProductCountResult> results, string? originalFileName)
+    {
+        if (results.IsEmpty)
+        {
+            await SendComplete(onProgress, null, 0, 0);
+            return;
+        }
+        MarkSharedStores(results.Values);
+        var fileName = BuildFileName(originalFileName, partial: true);
+        ExportToExcel(Ordered(sellers, results), Path.Combine(Directory.GetCurrentDirectory(), fileName));
+        await SendComplete(onProgress, fileName, results.Values.Count(r => r.IsOk), results.Count);
+    }
 
     // ---------------------------------------------------------------- background jobs (survive closing the page)
 
@@ -264,33 +311,281 @@ public class HepsiburadaSellerProductCountService
 
         return (job.Id, false);
     }
-    // ---------------------------------------------------------------- scrape.do flow
+
+    // ---------------------------------------------------------------- phase 1: slug variants
 
     /// <summary>
-    /// Tries the store URL for each slug variant of the seller name (hyphenated, joined, camelCase-split...)
-    /// until one resolves to a store whose name matches. A transport error (e.g. HTTP 502) stops the loop:
-    /// the slug is not the problem there, so the seller goes to the Chrome phase instead.
+    /// Tries the store URL for each slug variant of the seller name. Exact / generic-word matches are accepted;
+    /// a partial match is kept for the AI to confirm. A transport error stops the loop (the slug is not the problem).
     /// </summary>
-    private async Task<SellerProductCountResult> FetchViaScrapeDoWithRetryAsync(string seller, CancellationToken ct)
+    private async Task ResolveBySlugAsync(SellerWork w, CancellationToken ct)
     {
-        SellerProductCountResult? best = null;
-        foreach (var slug in SlugVariants(seller))
+        var r = w.Result;
+        var notFound = new List<string>();
+        foreach (var slug in SlugVariants(r.Seller))
         {
-            var r = await FetchSlugViaScrapeDoAsync(seller, slug, ct);
-            if (r.Status.StartsWith("OK")) return r;
-            if (r.Status.StartsWith("Error")) return r;
-            best ??= r;
-            if (r.Status.StartsWith("Ad eşleşmedi")) best = r; // a store exists but is another one; keep that info
+            w.TriedSlugs.Add(slug);
+            var page = await FetchStorePageAsync(slug, ct);
+
+            if (page.Error != null)
+            {
+                FlushNotFound(w, notFound);
+                w.Step($"/magaza/{slug}: {page.Error}");
+                r.Status = $"Error: {page.Error}";
+                return;
+            }
+            if (page.NotFound) { notFound.Add(slug); continue; }
+
+            FlushNotFound(w, notFound);
+            var match = SellerNameMatcher.Classify(r.Seller, page.Name);
+            w.Step($"/magaza/{slug} → \"{page.Name}\" ({SellerNameMatcher.Label(match)})");
+
+            if (SellerNameMatcher.IsTrusted(match))
+            {
+                Accept(r, page, MethodSlug, SellerNameMatcher.Label(match));
+                return;
+            }
+            if (match == NameMatch.Partial && w.PartialCandidate == null)
+                w.PartialCandidate = page;
         }
-        return best ?? new SellerProductCountResult { Seller = seller, Status = "Mağaza bulunamadı" };
+        FlushNotFound(w, notFound);
+
+        if (w.PartialCandidate is { } cand)
+            SetCheck(r, cand, MethodSlug, "isim kısmen tutuyor");
+        else
+            r.Status = "Mağaza bulunamadı";
     }
 
-    private async Task<SellerProductCountResult> FetchSlugViaScrapeDoAsync(string seller, string slug, CancellationToken ct)
+    private static void FlushNotFound(SellerWork w, List<string> slugs)
     {
-        var result = new SellerProductCountResult { Seller = seller };
+        if (slugs.Count == 0) return;
+        w.Step($"URL denendi, mağaza yok: {string.Join(", ", slugs)}");
+        slugs.Clear();
+    }
 
+    // ---------------------------------------------------------------- phase 2: AI
+
+    private async Task ResolveWithAiAsync(SellerWork w, HepsiburadaStoreAiResolver ai, CancellationToken ct)
+    {
+        var r = w.Result;
+        if (!ai.Enabled)
+        {
+            w.Step(ai.DisabledReason ?? "AI devre dışı");
+            return; // keep the phase 1 status ("Kontrol et" / "Mağaza bulunamadı" / Error)
+        }
+
+        // a) the slug phase found a store whose name only partially matches: ask whether it is the same seller
+        if (w.PartialCandidate is { } cand)
+        {
+            if (await ConfirmAsync(w, ai, cand, MethodSlug, ct)) return;
+        }
+
+        // b) let the AI search for the store
+        var lookup = await ai.FindStoreAsync(r.Seller, w.TriedSlugs, ct);
+        if (lookup.Error != null)
+        {
+            w.Step(lookup.Error);
+            if (KeepsStatus(r)) return;
+            r.Status = "Mağaza bulunamadı (AI sorgulanamadı)";
+            return;
+        }
+        if (!lookup.Found)
+        {
+            w.Step($"AI: Hepsiburada'da mağazası yok — {lookup.Evidence}");
+            if (KeepsStatus(r)) return;
+            r.Status = "Mağaza bulunamadı";
+            return;
+        }
+
+        w.Step($"AI önerisi: \"{lookup.StoreName}\" (/magaza/{lookup.Slug}) — {lookup.Evidence}");
+
+        if (!string.IsNullOrEmpty(lookup.Slug))
+        {
+            var page = await FetchStorePageAsync(lookup.Slug, ct);
+            if (page.Error == null && !page.NotFound)
+            {
+                await VerifyCandidateAsync(w, ai, page, MethodAi, ct);
+                return;
+            }
+            w.Step($"/magaza/{lookup.Slug} açılamadı ({page.Error ?? "mağaza yok"})");
+        }
+
+        if (!string.IsNullOrWhiteSpace(lookup.StoreName))
+            w.ChromeSearchName = lookup.StoreName; // phase 3 types this name into the search box
+        if (!KeepsStatus(r))
+            r.Status = w.ChromeSearchName != null ? "Mağaza bulunamadı (AI adı Chrome ile aranacak)" : "Mağaza bulunamadı";
+    }
+
+    /// <summary>
+    /// A "Kontrol et" row (store found, not verified) or a transport error (the slug may well exist) is more useful
+    /// than "Mağaza bulunamadı", so an AI "not found" does not overwrite it.
+    /// </summary>
+    private static bool KeepsStatus(SellerProductCountResult r) =>
+        r.Status.StartsWith("Kontrol et") || r.Status.StartsWith("Error");
+
+    /// <summary>Checks a store page found by AI or Chrome: trusted name match -> OK, otherwise the AI must confirm.</summary>
+    private async Task VerifyCandidateAsync(SellerWork w, HepsiburadaStoreAiResolver ai, StorePage page, string method, CancellationToken ct)
+    {
+        var match = SellerNameMatcher.Classify(w.Result.Seller, page.Name);
+        w.Step($"/magaza/{page.Slug} → \"{page.Name}\" ({SellerNameMatcher.Label(match)})");
+        if (SellerNameMatcher.IsTrusted(match))
+        {
+            Accept(w.Result, page, method, SellerNameMatcher.Label(match));
+            return;
+        }
+        await ConfirmAsync(w, ai, page, method, ct);
+    }
+
+    private async Task<bool> ConfirmAsync(SellerWork w, HepsiburadaStoreAiResolver ai, StorePage page, string method, CancellationToken ct)
+    {
+        var r = w.Result;
+        var verdict = await ai.ConfirmSameSellerAsync(r.Seller, page.Name ?? page.Slug, page.StoreUrl, ct);
+        if (verdict.Error != null)
+        {
+            w.Step($"AI onayı alınamadı: {verdict.Error}");
+            SetCheck(r, page, method, "AI onayı alınamadı");
+            return false;
+        }
+        if (verdict.Same)
+        {
+            w.Step($"AI onayı: aynı satıcı — {verdict.Reason}");
+            Accept(r, page, method, MatchAiConfirmed);
+            return true;
+        }
+        w.Step($"AI: farklı satıcı — {verdict.Reason}");
+        r.StoreName = page.Name;
+        r.StoreUrl = page.StoreUrl;
+        r.ProductCount = null; // another store: never report its numbers for this seller
+        r.SellerRating = null;
+        r.SellerRatingCount = null;
+        r.MatchType = "Farklı";
+        r.Method = method;
+        r.Status = $"Ad eşleşmedi: {page.Name} (AI: farklı satıcı)";
+        return false;
+    }
+
+    // ---------------------------------------------------------------- phase 3: Chrome search with the AI store name
+
+    private async Task ResolveWithChromeAsync(IWebDriver driver, SellerWork w, HepsiburadaStoreAiResolver ai, CancellationToken ct)
+    {
+        var searchName = w.ChromeSearchName!;
+        var hrefs = SearchStoreSuggestions(driver, searchName, ct);
+        if (hrefs.Count == 0)
+        {
+            w.Step($"Chrome: \"{searchName}\" aramasında 'Mağaza' önerisi çıkmadı");
+            if (!KeepsStatus(w.Result)) w.Result.Status = "Mağaza bulunamadı";
+            return;
+        }
+
+        foreach (var href in hrefs.Take(3))
+        {
+            ct.ThrowIfCancellationRequested();
+            var slug = SlugFromUrl(href);
+            if (slug == null) continue;
+
+            var page = await FetchStorePageAsync(slug, ct);
+            if (page.Error != null)
+            {
+                // Scrape.do failed: read the same data from the page in Chrome
+                driver.Navigate().GoToUrl($"{HomeUrl}/magaza/{slug}?tab=allproducts");
+                Thread.Sleep(2500);
+                page = ParseStorePage(slug, driver.PageSource);
+            }
+            if (page.NotFound || page.Error != null) continue;
+
+            // the store must match the seller, not just the name we typed
+            await VerifyCandidateAsync(w, ai, page, MethodAiChrome, ct);
+            if (w.Result.IsOk) return;
+        }
+        if (!w.Result.IsOk && !w.Result.Status.StartsWith("Ad eşleşmedi") && !KeepsStatus(w.Result))
+            w.Result.Status = "Mağaza bulunamadı";
+    }
+
+    /// <summary>
+    /// Types <paramref name="name"/> into the Hepsiburada search box and returns the store links of the suggestions
+    /// labelled "Mağaza". Only a link that points to /magaza/ is used; the store name is read later from the store
+    /// page itself, never from the suggestion box (whose container also holds the keyword suggestions).
+    /// </summary>
+    private static List<string> SearchStoreSuggestions(IWebDriver driver, string name, CancellationToken ct)
+    {
+        var js = (IJavaScriptExecutor)driver;
+        driver.Navigate().GoToUrl(HomeUrl);
+        var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(15));
+        TryDismissCookieBanner(driver);
+
+        js.ExecuteScript("var i=document.querySelector(\"input[data-test-id='search-bar-input'], input[type='search']\"); if(i){i.click(); i.focus();}");
+        Thread.Sleep(700);
+        for (int t = 0; t < 3; t++)
+        {
+            try
+            {
+                var box = wait.Until(d => d.FindElements(By.CssSelector("input[type='search'], input[data-test-id='search-bar-input'], input[name='q']"))
+                    .LastOrDefault(e => e.Displayed && e.Enabled));
+                box.SendKeys(Keys.Control + "a");
+                box.SendKeys(name);
+                break;
+            }
+            catch (StaleElementReferenceException) when (t < 2) { Thread.Sleep(400); }
+        }
+
+        const string storeLinksJs = @"
+            var out=[];
+            var els=[...document.querySelectorAll('body *')].filter(function(e){return e.children.length===0 && e.textContent.trim()==='Mağaza' && e.offsetParent!==null;});
+            for (var k=0;k<els.length;k++){
+                var a=els[k].closest('a');
+                if(a && a.href && a.href.indexOf('/magaza/')>=0 && out.indexOf(a.href)<0) out.push(a.href);
+            }
+            return out;";
+        const string storeLabelsJs = @"
+            return [...document.querySelectorAll('body *')].filter(function(e){return e.children.length===0 && e.textContent.trim()==='Mağaza' && e.offsetParent!==null && !e.closest('a');});";
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (js.ExecuteScript(storeLinksJs) is System.Collections.IList links && links.Count > 0)
+                return links.Cast<object>().Select(o => o.ToString()!).ToList();
+
+            // the suggestion row may be a clickable div instead of a link: click it and take the URL it opens
+            if (js.ExecuteScript(storeLabelsJs) is System.Collections.IList labels && labels.Count > 0 && labels[0] is IWebElement label)
+            {
+                try { label.Click(); } catch { js.ExecuteScript("arguments[0].click();", label); }
+                try
+                {
+                    new WebDriverWait(driver, TimeSpan.FromSeconds(6)).Until(d => d.Url.Contains("/magaza/", StringComparison.OrdinalIgnoreCase));
+                    return new List<string> { driver.Url };
+                }
+                catch (WebDriverTimeoutException) { return new List<string>(); }
+            }
+            Thread.Sleep(500);
+        }
+        return new List<string>();
+    }
+
+    private static string? SlugFromUrl(string url)
+    {
+        var m = Regex.Match(url, @"/magaza/([^/?#]+)", RegexOptions.IgnoreCase);
+        return m.Success ? Uri.UnescapeDataString(m.Groups[1].Value).ToLowerInvariant() : null;
+    }
+
+    // ---------------------------------------------------------------- store page (Scrape.do) + parsing
+
+    private sealed class StorePage
+    {
+        public required string Slug;
+        public string? Name;
+        public int? Count;
+        public bool Capped;
+        public double? SellerRating;
+        public int? SellerRatingCount;
+        public bool NotFound;
+        public string? Error;
+        public string StoreUrl => $"{HomeUrl}/magaza/{Slug}?tab=allproducts";
+    }
+
+    private async Task<StorePage> FetchStorePageAsync(string slug, CancellationToken ct)
+    {
         var storeUrl = $"{HomeUrl}/magaza/{slug}?tab=allproducts";
-        result.StoreUrl = storeUrl;
         Exception? last = null;
 
         for (int attempt = 1; attempt <= MaxAttempts; attempt++)
@@ -303,20 +598,14 @@ public class HepsiburadaSellerProductCountService
                 using var resp = await _http.GetAsync(api, ct);
 
                 if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
-                {
-                    result.Status = "Mağaza bulunamadı";
-                    return result;
-                }
+                    return new StorePage { Slug = slug, NotFound = true };
                 if ((int)resp.StatusCode == 429 || (int)resp.StatusCode >= 500)
                     throw new HttpRequestException($"HTTP {(int)resp.StatusCode}");
                 if (!resp.IsSuccessStatusCode)
-                {
-                    result.Status = $"Error: HTTP {(int)resp.StatusCode}";
-                    return result;
-                }
+                    return new StorePage { Slug = slug, Error = $"HTTP {(int)resp.StatusCode}" };
 
                 var html = await resp.Content.ReadAsStringAsync(ct);
-                return ParseStorePage(seller, html, result);
+                return ParseStorePage(slug, html);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -325,53 +614,117 @@ public class HepsiburadaSellerProductCountService
                 await Task.Delay(2000 * attempt + _random.Next(500, 1500), ct);
             }
         }
-
-        result.Status = $"Error: {last?.Message}";
-        return result;
+        return new StorePage { Slug = slug, Error = last?.Message ?? "bilinmeyen hata" };
     }
 
     private static readonly Regex HtmlCountRegex = new(
         @"(\d[\d\.\,]*)\s*(\+?)\s*(?:</span>)?\s*(?:<!--\s*-->)?\s*ürün\s+listeleniyor",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex RatingJsonRegex = new(
+        @"""rating""\s*:\s*\{\s*""rating""\s*:\s*([\d.]+)\s*,\s*""feedbackCount""\s*:\s*(\d+)", RegexOptions.Compiled);
+    private static readonly Regex DisplayedNameRegex = new(@"""displayedName""\s*:\s*""((?:[^""\\]|\\.)*)""", RegexOptions.Compiled);
+    private static readonly Regex UrlPostfixRegex = new(@"""urlPostfix""\s*:\s*""([^""]+)""", RegexOptions.Compiled);
 
-    private static SellerProductCountResult ParseStorePage(string seller, string html, SellerProductCountResult result)
+    /// <summary>
+    /// Reads count, store name and seller rating. Name and rating come from the MERCHANTINFO state JSON the page
+    /// embeds (window.MCONTENT.MERCHANTINFO): full display name, unlike the visible header which can be truncated.
+    /// </summary>
+    private static StorePage ParseStorePage(string slug, string html)
     {
+        var page = new StorePage { Slug = slug };
         if (html.Contains("Bağlantınız güvensiz", StringComparison.OrdinalIgnoreCase))
         {
-            result.Status = "Error: Hepsiburada erişimi engelledi";
-            return result;
+            page.Error = "Hepsiburada erişimi engelledi";
+            return page;
         }
+
+        var infoAt = html.IndexOf("MCONTENT.MERCHANTINFO", StringComparison.Ordinal);
+        var info = infoAt >= 0 ? html.Substring(infoAt, Math.Min(6000, html.Length - infoAt)) : "";
 
         var m = HtmlCountRegex.Match(html);
-        if (!m.Success)
+        if (m.Success)
         {
-            result.Status = "Mağaza bulunamadı";
-            return result;
+            page.Capped = m.Groups[2].Value == "+";
+            if (int.TryParse(m.Groups[1].Value.Replace(".", "").Replace(",", ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out var count))
+                page.Count = count;
         }
 
-        var capped = m.Groups[2].Value == "+";
-        if (int.TryParse(m.Groups[1].Value.Replace(".", "").Replace(",", ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out var count))
-            result.ProductCount = count;
-
-        var h1 = Regex.Match(html, @"<h1[^>]*>(.*?)</h1>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
-        var name = h1.Success ? System.Net.WebUtility.HtmlDecode(Regex.Replace(h1.Groups[1].Value, "<.*?>", "")).Trim() : "";
-        result.StoreName = name;
-
-        if (!result.ProductCount.HasValue)
-            result.Status = "Sayı okunamadı";
-        else if (name.Length > 0 && !NamesMatch(seller, name))
+        if (info.Length > 0)
         {
-            result.Status = $"Ad eşleşmedi: {name}";
-            result.ProductCount = null; // wrong store: don't report its count for this seller
+            var rm = RatingJsonRegex.Match(info);
+            if (rm.Success)
+            {
+                if (double.TryParse(rm.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var rating)) page.SellerRating = rating;
+                if (int.TryParse(rm.Groups[2].Value, out var fc)) page.SellerRatingCount = fc;
+            }
+            var nm = DisplayedNameRegex.Match(info);
+            if (nm.Success)
+            {
+                try { page.Name = JsonSerializer.Deserialize<string>($"\"{nm.Groups[1].Value}\"")?.Trim(); }
+                catch { page.Name = nm.Groups[1].Value.Trim(); }
+            }
+            var pm = UrlPostfixRegex.Match(info);
+            if (pm.Success) page.Slug = pm.Groups[1].Value.ToLowerInvariant(); // canonical slug (store may have been renamed)
         }
-        else if (name.Length == 0)
-            result.Status = capped ? "OK (10.000+ üst sınır; mağaza adı okunamadı)" : "OK (mağaza adı okunamadı)";
-        else
-            result.Status = capped ? "OK (10.000+ üst sınır, gerçek sayı daha fazla)" : "OK";
 
-        return result;
+        if (string.IsNullOrWhiteSpace(page.Name))
+        {
+            var h1 = Regex.Match(html, @"<h1[^>]*>(.*?)</h1>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+            if (h1.Success)
+                page.Name = System.Net.WebUtility.HtmlDecode(Regex.Replace(h1.Groups[1].Value, "<.*?>", "")).Trim();
+        }
+
+        if (!page.Count.HasValue && info.Length == 0)
+            page.NotFound = true; // not a store page (e.g. search/landing page returned with HTTP 200)
+        return page;
     }
-    // ---------------------------------------------------------------- selenium flow
+
+    // ---------------------------------------------------------------- result helpers
+
+    private static void Accept(SellerProductCountResult r, StorePage page, string method, string matchType)
+    {
+        r.StoreName = page.Name;
+        r.StoreUrl = page.StoreUrl;
+        r.ProductCount = page.Count;
+        r.SellerRating = page.SellerRating;
+        r.SellerRatingCount = page.SellerRatingCount;
+        r.Method = method;
+        r.MatchType = matchType;
+        r.Status = !page.Count.HasValue ? "Kontrol et: mağaza doğrulandı ama ürün sayısı okunamadı"
+            : page.Capped ? "OK (10.000+ üst sınır, gerçek sayı daha fazla)"
+            : "OK";
+    }
+
+    /// <summary>Store found but not verified: numbers are kept (yellow row) so a person can decide.</summary>
+    private static void SetCheck(SellerProductCountResult r, StorePage page, string method, string why)
+    {
+        r.StoreName = page.Name;
+        r.StoreUrl = page.StoreUrl;
+        r.ProductCount = page.Count;
+        r.SellerRating = page.SellerRating;
+        r.SellerRatingCount = page.SellerRatingCount;
+        r.Method = method;
+        r.MatchType = "Kontrol et";
+        r.Status = $"Kontrol et: {page.Name} ({why})";
+    }
+
+    /// <summary>Several sellers verified to the same store: only exact name matches stay OK.</summary>
+    private static void MarkSharedStores(IEnumerable<SellerProductCountResult> all)
+    {
+        var groups = all.Where(r => r.IsOk && !string.IsNullOrEmpty(r.StoreUrl))
+            .GroupBy(r => r.StoreUrl!.Split('?')[0], StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() > 1);
+        foreach (var g in groups)
+        {
+            foreach (var r in g.Where(r => r.MatchType != "Tam"))
+            {
+                r.Status = $"Kontrol et: aynı mağaza {g.Count()} satıcıya eşleşti ({string.Join(", ", g.Select(x => x.Seller))})";
+                r.MatchType = "Kontrol et";
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- selenium setup
 
     private static IWebDriver CreateDriver()
     {
@@ -397,210 +750,18 @@ public class HepsiburadaSellerProductCountService
         return driver;
     }
 
-    private async Task<SellerProductCountResult> ProcessSellerWithRetryAsync(IWebDriver driver, string seller, CancellationToken ct)
+    private static void TryDismissCookieBanner(IWebDriver driver)
     {
-        Exception? last = null;
-        for (int attempt = 1; attempt <= MaxAttempts; attempt++)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                await Task.Delay(_random.Next(300, 900), ct);
-                return ProcessSeller(driver, seller, ct);
-            }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex)
-            {
-                last = ex;
-                await Task.Delay(2000 * attempt + _random.Next(500, 1500), ct);
-            }
+            var btn = driver.FindElements(By.XPath("//button[normalize-space(.)='Kabul Et' or normalize-space(.)='Tümünü Kabul Et' or @id='onetrust-accept-btn-handler']"))
+                .FirstOrDefault(e => e.Displayed);
+            btn?.Click();
         }
-
-        return new SellerProductCountResult { Seller = seller, Status = $"Error: {last?.Message}" };
+        catch { }
     }
 
-    private SellerProductCountResult ProcessSeller(IWebDriver driver, string seller, CancellationToken ct)
-    {
-        var result = new SellerProductCountResult { Seller = seller };
-        var js = (IJavaScriptExecutor)driver;
-
-        driver.Navigate().GoToUrl(HomeUrl);
-        var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(15));
-        TryDismissCookieBanner(driver);
-
-        // 1) open the search overlay (JS click: a layer can cover the input) and type the name
-        js.ExecuteScript("var i=document.querySelector(\"input[data-test-id='search-bar-input'], input[type='search']\"); if(i){i.click(); i.focus();}");
-        Thread.Sleep(700);
-        for (int t = 0; t < 3; t++)
-        {
-            try
-            {
-                // the overlay renders its own input, so always re-find right before typing
-                var box = wait.Until(d => d.FindElements(By.CssSelector("input[type='search'], input[data-test-id='search-bar-input'], input[name='q']"))
-                    .LastOrDefault(e => e.Displayed && e.Enabled));
-                box.SendKeys(Keys.Control + "a");
-                box.SendKeys(seller);
-                break;
-            }
-            catch (StaleElementReferenceException) when (t < 2) { Thread.Sleep(400); }
-        }
-
-        // 2+3) wait for the suggestion labelled "Mağaza" and click its row, all inside one JS call (no stale refs)
-        // Picks the "Mağaza" suggestion whose store name matches the seller (arguments[0]); never the first one blindly.
-        const string clickStoreJs = @"
-            function norm(s){return (s||'').toLocaleLowerCase('tr').replace(/ı/g,'i').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]/g,'');}
-            var want=norm(arguments[0]);
-            var els=[...document.querySelectorAll('body *')].filter(function(e){return e.children.length===0 && e.textContent.trim()==='Mağaza' && e.offsetParent!==null;});
-            for (var k=0;k<els.length;k++){
-                var el=els[k]; var a=el.closest('a');
-                var row=a||(el.parentElement&&el.parentElement.parentElement)||el.parentElement;
-                var name=(row.innerText||'').replace('Mağaza','').trim();
-                var n=norm(name);
-                if(n && want && (n===want || n.indexOf(want)>=0 || want.indexOf(n)>=0)){
-                    return [el, name, a?a.href:null];
-                }
-            }
-            return null;";
-
-        System.Collections.IList? clicked = null;
-        var storeDeadline = DateTime.UtcNow.AddSeconds(10);
-        while (DateTime.UtcNow < storeDeadline && clicked == null)
-        {
-            ct.ThrowIfCancellationRequested();
-            clicked = js.ExecuteScript(clickStoreJs, seller) as System.Collections.IList;
-            if (clicked == null) Thread.Sleep(500);
-        }
-
-        if (clicked == null)
-        {
-            // Fallback: no "Mağaza" suggestion (common for very short names). Try the store URL directly.
-            if (!TryOpenStoreBySlug(driver, seller, result))
-            {
-                result.Status = "Mağaza bulunamadı";
-                return result;
-            }
-        }
-        else
-        {
-            result.StoreName = clicked[1]?.ToString() ?? "";
-            var href = clicked[2]?.ToString();
-
-            // real click on the "Mağaza" label (bubbles to the row); JS click as fallback
-            if (clicked[0] is IWebElement labelEl)
-            {
-                try { labelEl.Click(); }
-                catch (Exception) { js.ExecuteScript("arguments[0].click();", labelEl); }
-            }
-
-            // if the click didn't navigate, go to the href directly when we have one
-            try { new WebDriverWait(driver, TimeSpan.FromSeconds(6)).Until(d => d.Url.Contains("/magaza/", StringComparison.OrdinalIgnoreCase)); }
-            catch (WebDriverTimeoutException)
-            {
-                if (string.IsNullOrEmpty(href))
-                {
-                    result.Status = $"Mağaza tıklaması sayfa açmadı (URL: {driver.Url})";
-                    return result;
-                }
-                driver.Navigate().GoToUrl(href);
-            }
-        }
-
-        // 4+5) store page: dismiss banners, open "Tüm ürünler", read "N ürün listeleniyor".
-        // Retried in a loop: the page may not be hydrated yet when the first click happens.
-        var countRegex = new Regex(@"(\d[\d\.\,]*)\s*(\+?)\s*ürün\s+listeleniyor", RegexOptions.IgnoreCase);
-        string? number = null;
-        var isCapped = false; // Hepsiburada shows "10.000+" for very large stores
-        var deadline = DateTime.UtcNow.AddSeconds(30);
-        var attempts = 0;
-        while (DateTime.UtcNow < deadline && number == null)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            // cookie banner ("Kabul Et") covers the bottom of the page and can swallow clicks
-            js.ExecuteScript(@"
-                var b=[...document.querySelectorAll('button')].find(function(x){var t=x.textContent.trim();return (t==='Kabul Et'||t==='Tümünü Kabul Et') && x.offsetParent!==null;});
-                if(b) b.click();
-                var c=[...document.querySelectorAll('button,a')].find(function(x){return x.textContent.trim()==='Alışverişe devam et' && x.offsetParent!==null;});
-                if(c) c.click();");
-
-            var body = driver.FindElement(By.TagName("body")).Text;
-            var m = countRegex.Match(body);
-            if (m.Success) { number = m.Groups[1].Value; isCapped = m.Groups[2].Value == "+"; break; }
-
-            // find the tab; prefer navigating to its href (most reliable), else real click, else JS click
-            var tabInfo = js.ExecuteScript(@"
-                var els=[...document.querySelectorAll('a,button,[role=tab],div,span')].filter(function(e){return e.children.length===0 && e.textContent.trim()==='Tüm ürünler' && e.offsetParent!==null;});
-                if(!els.length) return null;
-                var a=els[0].closest('a');
-                return [els[0], a?a.href:null];") as System.Collections.IList;
-
-            if (tabInfo != null && attempts < 4)
-            {
-                attempts++;
-                var tabHref = tabInfo[1]?.ToString();
-                if (!string.IsNullOrEmpty(tabHref) && !string.Equals(tabHref, driver.Url, StringComparison.OrdinalIgnoreCase))
-                {
-                    driver.Navigate().GoToUrl(tabHref);
-                }
-                else if (tabInfo[0] is IWebElement tabEl)
-                {
-                    try { tabEl.Click(); }
-                    catch (Exception) { js.ExecuteScript("arguments[0].click();", tabEl); }
-                }
-            }
-
-            Thread.Sleep(1500);
-        }
-
-        if (number == null)
-        {
-            result.StoreUrl = driver.Url;
-            result.Status = $"Sayı okunamadı (URL: {driver.Url})";
-            return result;
-        }
-
-        result.StoreUrl = driver.Url;
-        if (number != null &&
-            int.TryParse(number.Replace(".", "").Replace(",", ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out var count))
-        {
-            result.ProductCount = count;
-        }
-
-        if (!result.ProductCount.HasValue)
-            result.Status = "Sayı okunamadı";
-        else if (!NamesMatch(seller, result.StoreName))
-            result.Status = $"Ad eşleşmedi: {result.StoreName}";
-        else
-            result.Status = isCapped ? "OK (10.000+ üst sınır, gerçek sayı daha fazla)" : "OK";
-
-        return result;
-    }
-
-    /// <summary>
-    /// Opens https://www.hepsiburada.com/magaza/{slug} for the seller name and checks the page is a real store
-    /// (has a "Tüm ürünler" tab). Sets StoreName from the page heading.
-    /// </summary>
-    private static bool TryOpenStoreBySlug(IWebDriver driver, string seller, SellerProductCountResult result)
-    {
-        foreach (var slug in SlugVariants(seller))
-        {
-            try
-            {
-                driver.Navigate().GoToUrl($"{HomeUrl}/magaza/{slug}");
-                var found = new WebDriverWait(driver, TimeSpan.FromSeconds(8)).Until(d =>
-                    (bool)((IJavaScriptExecutor)d).ExecuteScript(
-                        "return [...document.querySelectorAll('a,button,[role=tab],div,span')].some(function(e){return e.children.length===0 && e.textContent.trim()==='Tüm ürünler' && e.offsetParent!==null;});"));
-                if (!found) continue;
-                var h1 = driver.FindElements(By.TagName("h1")).FirstOrDefault(e => e.Displayed);
-                var name = h1?.Text?.Trim() ?? slug;
-                if (!NamesMatch(seller, name)) continue;
-                result.StoreName = name;
-                return true;
-            }
-            catch (WebDriverTimeoutException) { /* try next variant */ }
-        }
-        return false;
-    }
+    // ---------------------------------------------------------------- slugs
 
     /// <summary>
     /// Candidate store slugs for a seller name: "Tonerin Burada" -> tonerin-burada, tonerinburada;
@@ -622,7 +783,7 @@ public class HepsiburadaSellerProductCountService
 
     private static string Slugify(string s)
     {
-        var map = new Dictionary<char, string> { ['ı'] = "i", ['İ'] = "i", ['ş'] = "s", ['Ş'] = "s", ['ğ'] = "g", ['Ğ'] = "g", ['ü'] = "u", ['Ü'] = "u", ['ö'] = "o", ['Ö'] = "o", ['ç'] = "c", ['Ç'] = "c" };
+        var map = new Dictionary<char, string> { ['ı'] = "i", ['İ'] = "i", ['ş'] = "s", ['Ş'] = "s", ['ğ'] = "g", ['Ğ'] = "g", ['ü'] = "u", ['Ü'] = "u", ['ö'] = "o", ['Ö'] = "o", ['ç'] = "c", ['Ç'] = "c", ['&'] = "-and-" };
         var sb = new System.Text.StringBuilder();
         foreach (var ch in s.Trim())
         {
@@ -633,38 +794,7 @@ public class HepsiburadaSellerProductCountService
         return Regex.Replace(sb.ToString(), "-{2,}", "-").Trim('-');
     }
 
-    private static void TryDismissCookieBanner(IWebDriver driver)
-    {
-        try
-        {
-            var btn = driver.FindElements(By.XPath("//button[normalize-space(.)='Kabul Et' or normalize-space(.)='Tümünü Kabul Et' or @id='onetrust-accept-btn-handler']"))
-                .FirstOrDefault(e => e.Displayed);
-            btn?.Click();
-        }
-        catch { }
-    }
-
-    // ---------------------------------------------------------------- helpers
-
-    private static string Normalize(string s)
-    {
-        var lowered = s.Trim().ToLower(new CultureInfo("tr-TR"));
-        var sb = new System.Text.StringBuilder();
-        foreach (var ch in lowered.Normalize(System.Text.NormalizationForm.FormD))
-        {
-            if (CharUnicodeInfo.GetUnicodeCategory(ch) == UnicodeCategory.NonSpacingMark) continue;
-            if (char.IsLetterOrDigit(ch)) sb.Append(ch == 'ı' ? 'i' : ch);
-        }
-        return sb.ToString();
-    }
-
-    private static bool NamesMatch(string seller, string store)
-    {
-        var a = Normalize(seller);
-        var b = Normalize(store);
-        if (a.Length == 0 || b.Length == 0) return false;
-        return a == b || a.Contains(b) || b.Contains(a);
-    }
+    // ---------------------------------------------------------------- export
 
     private static List<SellerProductCountResult> Ordered(List<string> sellers, ConcurrentDictionary<string, SellerProductCountResult> results) =>
         sellers.Where(results.ContainsKey).Select(s => results[s]).ToList();
@@ -686,21 +816,33 @@ public class HepsiburadaSellerProductCountService
         catch { /* checkpoint is best-effort */ }
     }
 
+    /// <summary>Column titles; SellerExcelReader finds columns by these names when resuming.</summary>
+    public static class Columns
+    {
+        public const string Seller = "Satıcı";
+        public const string StoreName = "Mağaza Adı";
+        public const string ProductCount = "Ürün Sayısı";
+        public const string SellerRating = "Satıcı Puanı";
+        public const string SellerRatingCount = "Satıcı Puanı Değ. Sayısı";
+        public const string ProductRatingAvg = "Ürün Puan Ort.";
+        public const string Status = "Durum";
+        public const string Method = "Yöntem";
+        public const string MatchType = "Eşleşme";
+        public const string Detail = "Detay (uygulanan adımlar)";
+        public const string StoreUrl = "Mağaza URL";
+    }
+
     private static void ExportToExcel(List<SellerProductCountResult> results, string filePath)
     {
         using var package = new ExcelPackage();
         var ws = package.Workbook.Worksheets.Add("Seller Product Counts");
 
-        string[] headers = { "Satıcı", "Mağaza Adı", "Ürün Sayısı", "Durum", "Mağaza URL" };
-        for (int i = 0; i < headers.Length; i++)
-            ws.Cells[1, i + 1].Value = headers[i];
-
-        using (var range = ws.Cells[1, 1, 1, headers.Length])
+        string[] headers =
         {
-            range.Style.Font.Bold = true;
-            range.Style.Fill.PatternType = OfficeOpenXml.Style.ExcelFillStyle.Solid;
-            range.Style.Fill.BackgroundColor.SetColor(System.Drawing.Color.LightBlue);
-        }
+            Columns.Seller, Columns.StoreName, Columns.ProductCount, Columns.SellerRating, Columns.SellerRatingCount,
+            Columns.ProductRatingAvg, Columns.Status, Columns.Method, Columns.MatchType, Columns.Detail, Columns.StoreUrl
+        };
+        WriteHeader(ws, headers);
 
         int row = 2;
         foreach (var r in results)
@@ -708,23 +850,53 @@ public class HepsiburadaSellerProductCountService
             ws.Cells[row, 1].Value = r.Seller;
             ws.Cells[row, 2].Value = r.StoreName ?? "";
             if (r.ProductCount.HasValue) ws.Cells[row, 3].Value = r.ProductCount.Value;
-            ws.Cells[row, 4].Value = r.Status;
-            ws.Cells[row, 5].Value = r.StoreUrl ?? "";
+            if (r.SellerRating.HasValue) ws.Cells[row, 4].Value = r.SellerRating.Value;
+            if (r.SellerRatingCount.HasValue) ws.Cells[row, 5].Value = r.SellerRatingCount.Value;
+            if (r.ProductRatingAvg.HasValue) ws.Cells[row, 6].Value = r.ProductRatingAvg.Value;
+            ws.Cells[row, 7].Value = r.Status;
+            ws.Cells[row, 8].Value = r.Method ?? "";
+            ws.Cells[row, 9].Value = r.MatchType ?? "";
+            ws.Cells[row, 10].Value = r.Detail ?? "";
+            ws.Cells[row, 11].Value = r.StoreUrl ?? "";
 
-            var color = r.Status.StartsWith("OK") ? System.Drawing.Color.LightGreen
-                : r.ProductCount.HasValue ? System.Drawing.Color.LightYellow
+            var color = r.IsOk ? System.Drawing.Color.LightGreen
+                : r.Status.StartsWith("Kontrol et") ? System.Drawing.Color.LightYellow
                 : System.Drawing.Color.LightCoral;
-            ws.Cells[row, 4].Style.Fill.PatternType = OfficeOpenXml.Style.ExcelFillStyle.Solid;
-            ws.Cells[row, 4].Style.Fill.BackgroundColor.SetColor(color);
+            ws.Cells[row, 7].Style.Fill.PatternType = OfficeOpenXml.Style.ExcelFillStyle.Solid;
+            ws.Cells[row, 7].Style.Fill.BackgroundColor.SetColor(color);
             row++;
         }
 
-        ws.Column(1).Width = 36;
-        ws.Column(2).Width = 36;
-        ws.Column(3).Width = 14;
-        ws.Column(4).Width = 34;
-        ws.Column(5).Width = 70;
+        int[] widths = { 34, 34, 12, 12, 14, 14, 40, 26, 16, 90, 60 };
+        for (int i = 0; i < widths.Length; i++) ws.Column(i + 1).Width = widths[i];
+        ws.Column(10).Style.WrapText = false;
+        ws.View.FreezePanes(2, 2);
+
+        // second sheet: everything that is not verified, for a quick manual pass
+        var miss = package.Workbook.Worksheets.Add("Bulunamayanlar");
+        WriteHeader(miss, new[] { Columns.Seller, Columns.Status, Columns.Detail, "Bulunan Mağaza URL" });
+        int mrow = 2;
+        foreach (var r in results.Where(r => !r.IsOk))
+        {
+            miss.Cells[mrow, 1].Value = r.Seller;
+            miss.Cells[mrow, 2].Value = r.Status;
+            miss.Cells[mrow, 3].Value = r.Detail ?? "";
+            miss.Cells[mrow, 4].Value = r.StoreUrl ?? "";
+            mrow++;
+        }
+        miss.Column(1).Width = 34; miss.Column(2).Width = 50; miss.Column(3).Width = 100; miss.Column(4).Width = 60;
+
         package.SaveAs(new FileInfo(filePath));
+    }
+
+    private static void WriteHeader(ExcelWorksheet ws, string[] headers)
+    {
+        for (int i = 0; i < headers.Length; i++)
+            ws.Cells[1, i + 1].Value = headers[i];
+        using var range = ws.Cells[1, 1, 1, headers.Length];
+        range.Style.Font.Bold = true;
+        range.Style.Fill.PatternType = OfficeOpenXml.Style.ExcelFillStyle.Solid;
+        range.Style.Fill.BackgroundColor.SetColor(System.Drawing.Color.LightBlue);
     }
 
     private static async Task SendComplete(Func<int, string, string, Task> onProgress, string? fileName, int foundCount, int totalCount)
@@ -737,7 +909,7 @@ public class HepsiburadaSellerProductCountService
             foundCount,
             totalCount
         };
-        await onProgress(100, System.Text.Json.JsonSerializer.Serialize(data), "complete");
+        await onProgress(100, JsonSerializer.Serialize(data), "complete");
     }
 }
 
@@ -747,7 +919,18 @@ public class SellerProductCountResult
     public string? StoreName { get; set; }
     public string? StoreUrl { get; set; }
     public int? ProductCount { get; set; }
+    public double? SellerRating { get; set; }
+    public int? SellerRatingCount { get; set; }
+    public double? ProductRatingAvg { get; set; }
     public string Status { get; set; } = "";
+    /// <summary>How the store was found: URL varyantı / AI web arama / AI + Hepsiburada arama (Chrome) / Önceki çalışma.</summary>
+    public string? Method { get; set; }
+    /// <summary>Why the store is accepted: Tam / Ek kelime farkı / AI onaylı / Kontrol et / Farklı.</summary>
+    public string? MatchType { get; set; }
+    /// <summary>Every step applied, in order (slugs tried, AI answers, checks).</summary>
+    public string? Detail { get; set; }
+
+    public bool IsOk => Status.StartsWith("OK", StringComparison.Ordinal);
 }
 
 public record SellerJobEntry(int Progress, string Message, string Type);
