@@ -54,23 +54,47 @@ public static class SellerExcelReader
         var ws = package.Workbook.Worksheets.FirstOrDefault();
         if (ws == null) return map;
 
+        // Columns are located by header text so both the old 5-column layout and the new one are read.
+        var cols = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var colCount = ws.Dimension?.Columns ?? 0;
+        for (int c = 1; c <= colCount; c++)
+        {
+            var h = ws.Cells[1, c].Value?.ToString()?.Trim();
+            if (!string.IsNullOrEmpty(h)) cols[h] = c;
+        }
+        int Col(string name, int fallback) => cols.TryGetValue(name, out var c) ? c : fallback;
+        int cSeller = Col("Satıcı", 1), cStore = Col("Mağaza Adı", 2), cCount = Col("Ürün Sayısı", 3),
+            cStatus = Col("Durum", 4), cUrl = Col("Mağaza URL", 5);
+        int cScore = Col("Satıcı Puanı", 0), cRating = Col("Ürün Puan Ort.", 0), cSource = Col("Kaynak", 0), cOld = Col("Eski Ürün Sayısı", 0);
+
+        string? Text(int row, int col) => col > 0 ? ws.Cells[row, col].Value?.ToString()?.Trim() : null;
+        decimal? Dec(int row, int col)
+        {
+            var t = Text(row, col);
+            return !string.IsNullOrEmpty(t) && decimal.TryParse(t, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : null;
+        }
+
         var rows = ws.Dimension?.Rows ?? 0;
         for (int row = 2; row <= rows; row++)
         {
-            var seller = ws.Cells[row, 1].Value?.ToString()?.Trim();
-            var status = ws.Cells[row, 4].Value?.ToString()?.Trim() ?? "";
+            var seller = Text(row, cSeller);
+            var status = Text(row, cStatus) ?? "";
             if (string.IsNullOrWhiteSpace(seller) || !status.StartsWith("OK", StringComparison.OrdinalIgnoreCase))
                 continue;
-            if (!int.TryParse(Convert.ToString(ws.Cells[row, 3].Value, System.Globalization.CultureInfo.InvariantCulture), out var count))
+            if (!int.TryParse(Convert.ToString(ws.Cells[row, cCount].Value, System.Globalization.CultureInfo.InvariantCulture), out var count))
                 continue;
 
             map[seller] = new SellerProductCountResult
             {
                 Seller = seller,
-                StoreName = ws.Cells[row, 2].Value?.ToString(),
+                StoreName = Text(row, cStore),
                 ProductCount = count,
                 Status = status,
-                StoreUrl = ws.Cells[row, 5].Value?.ToString()
+                StoreUrl = Text(row, cUrl),
+                SellerScore = Dec(row, cScore),
+                RatingAverage = Dec(row, cRating),
+                Source = Text(row, cSource),
+                OldProductCount = Dec(row, cOld) is { } o ? (int)o : null
             };
         }
 
