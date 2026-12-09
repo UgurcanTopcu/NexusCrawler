@@ -237,6 +237,13 @@
                         <div style="color:#94a3b8;margin-bottom:8px;">Verified <b>OK</b> rows in this file are skipped. OK rows with a missing rating, a mismatching or multi-line store name, or a "kontrol et" note are checked again. The final Excel contains everything.</div>
                         <input type="file" id="prevInput" accept=".xlsx,.xls" style="color:#e2e8f0;">
                     </div>
+                    <div style="margin-top:12px;padding:12px 14px;border:1px dashed rgba(139,92,246,0.4);border-radius:10px;font-size:13px;color:#cbd5e1;">
+                        <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
+                            <input type="checkbox" id="categoriesInput" style="margin-top:3px;">
+                            <span><b>🗂️ Category breakdown</b> — product count per store category ("Kategoriler" sheet).
+                            <span style="color:#94a3b8;">Costs extra Scrape.do requests: 1 per category per store (OK rows only).</span></span>
+                        </label>
+                    </div>
                     <div class="info-pills">
                         <div class="pill"><span>📊</span> Column A = Seller names</div>
                         <div class="pill"><span>🌐</span> URL variants → AI (Claude web search) → Chrome search</div>
@@ -426,6 +433,7 @@
             formData.append('file', file);
             const prev = document.getElementById('prevInput').files[0];
             if (prev) formData.append('previous', prev);
+            if (document.getElementById('categoriesInput').checked) formData.append('categories', '1');
 
             addLog('Starting in the background (you can close this page; the run keeps going)...', 'info');
 

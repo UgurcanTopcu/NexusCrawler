@@ -808,7 +808,8 @@ app.MapPost("/api/hepsiburada-seller-count/start", async (HttpRequest request, H
     var excel = await SseHelper.ReadFileToMemoryStreamAsync(file);
     MemoryStream? prevStream = previous is { Length: > 0 } ? await SseHelper.ReadFileToMemoryStreamAsync(previous) : null;
 
-    var (jobId, alreadyRunning) = sellerService.StartJob(excel, prevStream, file.FileName);
+    var includeCategories = form["categories"].ToString() == "1";
+    var (jobId, alreadyRunning) = sellerService.StartJob(excel, prevStream, file.FileName, includeCategories);
     if (alreadyRunning)
     {
         excel.Dispose();

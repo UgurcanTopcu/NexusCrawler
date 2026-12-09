@@ -27,6 +27,7 @@ public class HepsiburadaSellerProductCountService
     private const string HomeUrl = "https://www.hepsiburada.com";
     private const int ScrapeDoParallelism = 10;     // phase 1
     private const int AiParallelism = 3;            // phase 2
+    private const int CategoryParallelism = 4;      // phase 4 (each store does its category requests one by one)
     private const int SeleniumFallbackWindows = 2;  // phase 3
     private const bool Headless = false;            // visible Chrome window (phase 3 only)
     private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(90) };
@@ -67,7 +68,8 @@ public class HepsiburadaSellerProductCountService
         Func<int, string, string, Task> onProgress,
         string? sessionId = null,
         string? originalFileName = null,
-        Stream? previousStream = null)
+        Stream? previousStream = null,
+        bool includeCategories = false)
     {
         var cts = new CancellationTokenSource();
         if (!string.IsNullOrEmpty(sessionId))
@@ -108,7 +110,7 @@ public class HepsiburadaSellerProductCountService
                 work[s] = new SellerWork { Result = new SellerProductCountResult { Seller = s } };
 
             var ai = new HepsiburadaStoreAiResolver();
-            await onProgress(4, ai.Enabled ? "🤖 AI store lookup: enabled (Claude + web search)" : $"🤖 {ai.DisabledReason}", ai.Enabled ? "info" : "warning");
+            await onProgress(4, ai.Enabled ? $"🤖 AI store lookup: enabled ({ai.ProviderName} + web search)" : $"🤖 {ai.DisabledReason}", ai.Enabled ? "info" : "warning");
 
             using var progressLock = new SemaphoreSlim(1, 1);
             var reported = 0;
@@ -222,6 +224,13 @@ public class HepsiburadaSellerProductCountService
 
             MarkSharedStores(results.Values);
 
+            // ---- Product rating average ("Ürün değerlendirmeleri") for every verified store
+            await FetchProductRatingsAsync(results.Values.Where(r => r.IsOk && !r.ProductRatingAvg.HasValue).ToList(), onProgress, cts.Token);
+
+            // ---- Phase 4 (optional): product count per store category via ?kategori=ID (plain Scrape.do requests)
+            if (includeCategories)
+                await FetchCategoryCountsAsync(results.Values.Where(r => r.IsOk).ToList(), onProgress, cts.Token);
+
             await onProgress(95, $"📊 Creating Excel report for {results.Count:N0} sellers...", "info");
             var fileName = BuildFileName(originalFileName, partial: false);
             ExportToExcel(Ordered(sellers, results), Path.Combine(Directory.GetCurrentDirectory(), fileName));
@@ -278,7 +287,7 @@ public class HepsiburadaSellerProductCountService
     /// Starts the run in the background so it keeps going when the browser page is closed.
     /// Only one run at a time: if one is active its id is returned with alreadyRunning = true.
     /// </summary>
-    public (string JobId, bool AlreadyRunning) StartJob(MemoryStream excel, MemoryStream? previous, string? originalFileName)
+    public (string JobId, bool AlreadyRunning) StartJob(MemoryStream excel, MemoryStream? previous, string? originalFileName, bool includeCategories = false)
     {
         var running = ActiveJobId;
         if (running != null) return (running, true);
@@ -295,7 +304,8 @@ public class HepsiburadaSellerProductCountService
                     (p, m, t) => { job.Add(p, m, t); return Task.CompletedTask; },
                     job.Id,
                     originalFileName,
-                    previous);
+                    previous,
+                    includeCategories);
             }
             catch (Exception ex)
             {
@@ -580,12 +590,16 @@ public class HepsiburadaSellerProductCountService
         public int? SellerRatingCount;
         public bool NotFound;
         public string? Error;
+        public List<CategoryCount> Categories = new();
+        public string? MerchantId;
         public string StoreUrl => $"{HomeUrl}/magaza/{Slug}?tab=allproducts";
     }
 
-    private async Task<StorePage> FetchStorePageAsync(string slug, CancellationToken ct)
+    private async Task<StorePage> FetchStorePageAsync(string slug, CancellationToken ct, string? categoryId = null)
     {
-        var storeUrl = $"{HomeUrl}/magaza/{slug}?tab=allproducts";
+        var storeUrl = categoryId == null
+            ? $"{HomeUrl}/magaza/{slug}?tab=allproducts"
+            : $"{HomeUrl}/magaza/{slug}?kategori={categoryId}&tab=allproducts";
         Exception? last = null;
 
         for (int attempt = 1; attempt <= MaxAttempts; attempt++)
@@ -623,6 +637,10 @@ public class HepsiburadaSellerProductCountService
     private static readonly Regex RatingJsonRegex = new(
         @"""rating""\s*:\s*\{\s*""rating""\s*:\s*([\d.]+)\s*,\s*""feedbackCount""\s*:\s*(\d+)", RegexOptions.Compiled);
     private static readonly Regex DisplayedNameRegex = new(@"""displayedName""\s*:\s*""((?:[^""\\]|\\.)*)""", RegexOptions.Compiled);
+    private static readonly Regex MerchantIdRegex = new(
+        @"""merchantDetail""\s*:\s*\{\s*""id""\s*:\s*""([0-9a-fA-F\-]{36})""", RegexOptions.Compiled);
+    private static readonly Regex ProductRatingRegex = new(
+        @"""rateData""\s*:\s*\{\s*""average""\s*:\s*""?([\d.,]+)""?\s*,\s*""totalVote""\s*:\s*(\d+)", RegexOptions.Compiled);
     private static readonly Regex UrlPostfixRegex = new(@"""urlPostfix""\s*:\s*""([^""]+)""", RegexOptions.Compiled);
 
     /// <summary>
@@ -663,9 +681,13 @@ public class HepsiburadaSellerProductCountService
                 try { page.Name = JsonSerializer.Deserialize<string>($"\"{nm.Groups[1].Value}\"")?.Trim(); }
                 catch { page.Name = nm.Groups[1].Value.Trim(); }
             }
+            var mid = MerchantIdRegex.Match(info);
+            if (mid.Success) page.MerchantId = mid.Groups[1].Value;
             var pm = UrlPostfixRegex.Match(info);
             if (pm.Success) page.Slug = pm.Groups[1].Value.ToLowerInvariant(); // canonical slug (store may have been renamed)
         }
+
+        page.Categories = ParseCategories(html);
 
         if (string.IsNullOrWhiteSpace(page.Name))
         {
@@ -679,6 +701,139 @@ public class HepsiburadaSellerProductCountService
         return page;
     }
 
+    // ---------------------------------------------------------------- product rating average
+
+    /// <summary>
+    /// The "Ürün değerlendirmeleri" average (e.g. 4,5) is not in the store page; the page loads it from
+    /// usercontent.hepsiburada.com/productReviews?merchantId=GUID (JSON with "rateData":{"average":"4,5","totalVote":...}).
+    /// The merchant GUID comes from the store page's MERCHANTINFO. Failures leave the cell empty, status is untouched.
+    /// </summary>
+    private async Task FetchProductRatingsAsync(List<SellerProductCountResult> oks,
+        Func<int, string, string, Task> onProgress, CancellationToken ct)
+    {
+        if (oks.Count == 0) return;
+        await onProgress(88, $"⭐ Product rating average for {oks.Count:N0} store(s)", "info");
+        var done = 0;
+        await Parallel.ForEachAsync(oks,
+            new ParallelOptions { MaxDegreeOfParallelism = ScrapeDoParallelism, CancellationToken = ct },
+            async (r, token) =>
+            {
+                try
+                {
+                    var merchantId = r.MerchantId;
+                    if (merchantId == null)
+                    {
+                        var slug = SlugFromUrl(r.StoreUrl ?? "");
+                        if (slug != null) merchantId = (await FetchStorePageAsync(slug, token)).MerchantId;
+                    }
+                    if (merchantId != null)
+                    {
+                        r.MerchantId = merchantId;
+                        r.ProductRatingAvg = await FetchProductRatingAsync(merchantId, token);
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException) { /* best-effort */ }
+                var n = Interlocked.Increment(ref done);
+                if (n % 25 == 0 || n == oks.Count)
+                    await onProgress(88 + (int)(2.0 * n / oks.Count), $"⭐ Product ratings: {n:N0}/{oks.Count:N0}", "info");
+            });
+    }
+
+    private async Task<double?> FetchProductRatingAsync(string merchantId, CancellationToken ct)
+    {
+        var url = $"https://usercontent.hepsiburada.com/productReviews?merchantId={merchantId}";
+        for (int attempt = 1; attempt <= MaxAttempts; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var api = $"{_config.BaseUrl}?url={Uri.EscapeDataString(url)}&token={_config.ApiToken}";
+                if (attempt == MaxAttempts) api += "&super=true";
+                using var resp = await _http.GetAsync(api, ct);
+                if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+                if ((int)resp.StatusCode == 429 || (int)resp.StatusCode >= 500) throw new HttpRequestException($"HTTP {(int)resp.StatusCode}");
+                if (!resp.IsSuccessStatusCode) return null;
+                var body = await resp.Content.ReadAsStringAsync(ct);
+                // the JSON embeds the state as escaped text in "html": undo one level of escaping before matching
+                var m = ProductRatingRegex.Match(body);
+                if (!m.Success) m = ProductRatingRegex.Match(body.Replace("\\\"", "\""));
+                if (!m.Success) return null; // store without reviews
+                return double.TryParse(m.Groups[1].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out var avg) ? avg : null;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception) when (attempt < MaxAttempts)
+            {
+                await Task.Delay(2000 * attempt + _random.Next(500, 1500), ct);
+            }
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------- store categories
+
+    private static readonly Regex CategoryRegex = new(
+        @"""categoryId""\s*:\s*""(\d+)""\s*,\s*""urlValue""\s*:\s*""[^""]*""\s*,\s*""categoryName""\s*:\s*""((?:[^""\\]|\\.)*)""",
+        RegexOptions.Compiled);
+
+    /// <summary>Category filter list the store page embeds ("allCategories" in the page state), "Tüm kategoriler" excluded.</summary>
+    private static List<CategoryCount> ParseCategories(string html)
+    {
+        var list = new List<CategoryCount>();
+        var at = html.IndexOf("\"allCategories\":[", StringComparison.Ordinal);
+        if (at < 0) return list;
+        var end = html.IndexOf("\"totalProductCount\"", at, StringComparison.Ordinal);
+        var block = html.Substring(at, (end > at ? end - at : Math.Min(8000, html.Length - at)));
+        foreach (Match m in CategoryRegex.Matches(block))
+        {
+            var id = m.Groups[1].Value;
+            if (id == "999999999" || list.Any(c => c.Id == id)) continue;
+            string name;
+            try { name = JsonSerializer.Deserialize<string>($"\"{m.Groups[2].Value}\"") ?? m.Groups[2].Value; }
+            catch { name = m.Groups[2].Value; }
+            list.Add(new CategoryCount { Id = id, Name = name.Trim() });
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// For every verified store: reads the category list (from the store page when not known yet) and then the
+    /// "N ürün listeleniyor" count of ?kategori=ID. Clicking a category only adds that parameter to the URL,
+    /// so no browser automation is needed. Failures leave the count empty; they never change the row status.
+    /// </summary>
+    private async Task FetchCategoryCountsAsync(List<SellerProductCountResult> oks,
+        Func<int, string, string, Task> onProgress, CancellationToken ct)
+    {
+        if (oks.Count == 0) return;
+        await onProgress(90, $"🗂️ Phase 4: category counts for {oks.Count:N0} store(s)", "info");
+        var done = 0;
+        await Parallel.ForEachAsync(oks,
+            new ParallelOptions { MaxDegreeOfParallelism = CategoryParallelism, CancellationToken = ct },
+            async (r, token) =>
+            {
+                try
+                {
+                    var slug = SlugFromUrl(r.StoreUrl ?? "");
+                    if (slug == null) return;
+                    if (r.Categories.Count == 0)
+                    {
+                        var main = await FetchStorePageAsync(slug, token);
+                        r.Categories = main.Categories;
+                    }
+                    foreach (var c in r.Categories.Where(c => !c.Count.HasValue))
+                    {
+                        await Task.Delay(_random.Next(150, 500), token);
+                        var page = await FetchStorePageAsync(slug, token, c.Id);
+                        c.Count = page.Count;
+                        c.Capped = page.Capped;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException) { /* best-effort */ }
+                var n = Interlocked.Increment(ref done);
+                if (n % 10 == 0 || n == oks.Count)
+                    await onProgress(90 + (int)(4.0 * n / oks.Count), $"🗂️ Categories: {n:N0}/{oks.Count:N0} store(s)", "info");
+            });
+    }
+
     // ---------------------------------------------------------------- result helpers
 
     private static void Accept(SellerProductCountResult r, StorePage page, string method, string matchType)
@@ -688,6 +843,8 @@ public class HepsiburadaSellerProductCountService
         r.ProductCount = page.Count;
         r.SellerRating = page.SellerRating;
         r.SellerRatingCount = page.SellerRatingCount;
+        r.Categories = page.Categories;
+        r.MerchantId = page.MerchantId;
         r.Method = method;
         r.MatchType = matchType;
         r.Status = !page.Count.HasValue ? "Kontrol et: mağaza doğrulandı ama ürün sayısı okunamadı"
@@ -703,6 +860,8 @@ public class HepsiburadaSellerProductCountService
         r.ProductCount = page.Count;
         r.SellerRating = page.SellerRating;
         r.SellerRatingCount = page.SellerRatingCount;
+        r.Categories = page.Categories;
+        r.MerchantId = page.MerchantId;
         r.Method = method;
         r.MatchType = "Kontrol et";
         r.Status = $"Kontrol et: {page.Name} ({why})";
@@ -886,6 +1045,29 @@ public class HepsiburadaSellerProductCountService
         }
         miss.Column(1).Width = 34; miss.Column(2).Width = 50; miss.Column(3).Width = 100; miss.Column(4).Width = 60;
 
+        // third sheet: product count per store category (only when the category phase ran)
+        if (results.Any(r => r.Categories.Any(c => c.Count.HasValue)))
+        {
+            var cat = package.Workbook.Worksheets.Add("Kategoriler");
+            WriteHeader(cat, new[] { Columns.Seller, Columns.StoreName, "Kategori", "Kategori ID", "Kategori Ürün Sayısı", Columns.ProductCount });
+            int crow = 2;
+            foreach (var r in results.Where(r => r.IsOk))
+            {
+                foreach (var c in r.Categories)
+                {
+                    cat.Cells[crow, 1].Value = r.Seller;
+                    cat.Cells[crow, 2].Value = r.StoreName ?? "";
+                    cat.Cells[crow, 3].Value = c.Name;
+                    cat.Cells[crow, 4].Value = c.Id;
+                    if (c.Count.HasValue) cat.Cells[crow, 5].Value = c.Count.Value;
+                    if (r.ProductCount.HasValue) cat.Cells[crow, 6].Value = r.ProductCount.Value;
+                    crow++;
+                }
+            }
+            cat.Column(1).Width = 34; cat.Column(2).Width = 34; cat.Column(3).Width = 40; cat.Column(4).Width = 14; cat.Column(5).Width = 20; cat.Column(6).Width = 14;
+            cat.View.FreezePanes(2, 1);
+        }
+
         package.SaveAs(new FileInfo(filePath));
     }
 
@@ -929,8 +1111,20 @@ public class SellerProductCountResult
     public string? MatchType { get; set; }
     /// <summary>Every step applied, in order (slugs tried, AI answers, checks).</summary>
     public string? Detail { get; set; }
+    /// <summary>Store categories with their product counts (only filled when the category option is on).</summary>
+    public List<CategoryCount> Categories { get; set; } = new();
+    /// <summary>Hepsiburada merchant GUID of the store (needed for the product review summary); not exported.</summary>
+    public string? MerchantId { get; set; }
 
     public bool IsOk => Status.StartsWith("OK", StringComparison.Ordinal);
+}
+
+public class CategoryCount
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public int? Count { get; set; }
+    public bool Capped { get; set; }
 }
 
 public record SellerJobEntry(int Progress, string Message, string Type);

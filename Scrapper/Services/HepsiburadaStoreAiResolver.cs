@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Anthropic;
@@ -23,18 +24,31 @@ public sealed class HepsiburadaStoreAiResolver
     private readonly ConcurrentDictionary<string, Task<AiSameSeller>> _confirmCache = new(StringComparer.OrdinalIgnoreCase);
     private volatile string? _disabledReason;
 
+    // Gemini (GEMINI_API_KEY / GOOGLE_API_KEY) is used when set; otherwise Claude.
+    private static readonly HttpClient _geminiHttp = new() { Timeout = TimeSpan.FromSeconds(120) };
+    private readonly string? _geminiKey;
+    private readonly string _geminiModel = Environment.GetEnvironmentVariable("GEMINI_MODEL") is { Length: > 0 } gm ? gm : "gemini-2.5-flash";
+
     public HepsiburadaStoreAiResolver()
     {
+        var gk = Environment.GetEnvironmentVariable("GEMINI_API_KEY");
+        if (string.IsNullOrWhiteSpace(gk)) gk = Environment.GetEnvironmentVariable("GOOGLE_API_KEY");
+        if (!string.IsNullOrWhiteSpace(gk))
+        {
+            _geminiKey = gk.Trim();
+            return;
+        }
         if (!HasCredentials())
         {
-            _disabledReason = "AI devre dışı (ANTHROPIC_API_KEY ya da 'ant auth login' yok)";
+            _disabledReason = "AI devre dışı (GEMINI_API_KEY, ANTHROPIC_API_KEY ya da 'ant auth login' yok)";
             return;
         }
         try { _client = new AnthropicClient(); }
         catch (Exception ex) { _disabledReason = $"AI devre dışı ({ex.Message})"; }
     }
 
-    public bool Enabled => _client != null && _disabledReason == null;
+    public bool Enabled => (_client != null || _geminiKey != null) && _disabledReason == null;
+    public string ProviderName => _geminiKey != null ? $"Gemini ({_geminiModel})" : "Claude";
     public string? DisabledReason => _disabledReason;
 
     private static bool HasCredentials()
@@ -157,9 +171,63 @@ public sealed class HepsiburadaStoreAiResolver
 
     // ------------------------------------------------------------------ plumbing
 
+    /// <summary>
+    /// Gemini generateContent. Web search = google_search grounding; it cannot be limited to one domain and cannot be
+    /// combined with a JSON response schema, so the prompt asks for hepsiburada.com only and for a JSON object that is
+    /// parsed from the text. Whatever it names is opened and name-checked by the caller anyway.
+    /// </summary>
+    private async Task<JsonElement?> AskGeminiAsync(string system, string prompt, bool webSearch, CancellationToken ct)
+    {
+        var sys = system + "\n\nAnswer with ONLY one JSON object (no markdown, no code fence) with exactly the fields described."
+                  + (webSearch ? "\nUse Google Search restricted to results from hepsiburada.com (search e.g. \"site:hepsiburada.com/magaza <seller name>\")." : "");
+        var body = new Dictionary<string, object?>
+        {
+            ["systemInstruction"] = new { parts = new[] { new { text = sys } } },
+            ["contents"] = new[] { new { role = "user", parts = new[] { new { text = prompt } } } },
+            ["generationConfig"] = new { temperature = 0.1 },
+        };
+        if (webSearch) body["tools"] = new[] { new { google_search = new { } } };
+
+        var url = $"https://generativelanguage.googleapis.com/v1beta/models/{_geminiModel}:generateContent";
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
+            req.Headers.Add("x-goog-api-key", _geminiKey);
+            using var resp = await _geminiHttp.SendAsync(req, ct);
+            if ((int)resp.StatusCode is 400 or 401 or 403)
+            {
+                var err = await resp.Content.ReadAsStringAsync(ct);
+                _disabledReason = $"AI devre dışı (Gemini {(int)resp.StatusCode}: API anahtarını/modeli kontrol et)";
+                throw new InvalidOperationException($"Gemini {(int)resp.StatusCode}: {(err.Length > 200 ? err[..200] : err)}");
+            }
+            if ((int)resp.StatusCode == 429 || (int)resp.StatusCode >= 500)
+            {
+                if (attempt == 3) throw new HttpRequestException($"Gemini HTTP {(int)resp.StatusCode}");
+                await Task.Delay(3000 * attempt, ct);
+                continue;
+            }
+            resp.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("candidates", out var cands) || cands.GetArrayLength() == 0) return null;
+            var text = "";
+            if (cands[0].TryGetProperty("content", out var content) && content.TryGetProperty("parts", out var parts))
+                foreach (var part in parts.EnumerateArray())
+                    if (part.TryGetProperty("text", out var t)) text += t.GetString();
+            var start = text.IndexOf('{');
+            var end = text.LastIndexOf('}');
+            if (start < 0 || end <= start) return null;
+            using var j = JsonDocument.Parse(text[start..(end + 1)]);
+            return j.RootElement.Clone();
+        }
+        return null;
+    }
+
     private async Task<JsonElement?> AskJsonAsync(
         string system, string prompt, Dictionary<string, JsonElement> schema, bool webSearch, Effort effort, CancellationToken ct)
     {
+        if (_geminiKey != null) return await AskGeminiAsync(system, prompt, webSearch, ct);
+
         var messages = new List<BetaMessageParam> { new BetaUserMessageParam { Content = prompt } };
 
         // a server-side web search can stop with pause_turn; send the turn back to let it continue
